@@ -6,6 +6,7 @@
 [![A/UBSan][sanitizers-badge]][sanitizers-link]
 [![Valgrind][valgrind-badge]][valgrind-link]
 [![Reload][reload-badge]][reload-link]
+[![Blocking][blocking-badge]][blocking-link]
 [![CodeQL][codeql-badge]][codeql-link]
 [![Lint][lint-badge]][lint-link]
 
@@ -21,6 +22,8 @@
 [valgrind-link]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/valgrind.yml
 [reload-badge]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/reload.yml/badge.svg
 [reload-link]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/reload.yml
+[blocking-badge]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/blocking.yml/badge.svg
+[blocking-link]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/blocking.yml
 [codeql-badge]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/codeql.yml/badge.svg
 [codeql-link]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/codeql.yml
 [lint-badge]: https://github.com/sysadmin-labs/nginx-gridfs-module/actions/workflows/lint.yml/badge.svg
@@ -117,7 +120,11 @@ network.
 
 Reading is synchronous: libmongoc is a blocking library, and a worker
 fetching a file is not serving anything else meanwhile.  Several workers and
-small files are what this is good for.  A request also holds as much memory
+small files are what this is good for.  `ci/blocking.sh` measures it: with
+one worker and a MongoDB that takes two seconds per query, a request for a
+location that never asks MongoDB anything waits the four seconds of the
+whole download, and it still does after the client of that download has
+hung up.  A request also holds as much memory
 as the part of the file it asks for -- the buffers are sent as they are
 read, but they cannot be reused until the client has taken them.
 
@@ -149,6 +156,7 @@ ci/build.sh 1.30.5 /tmp/nginx-gridfs
 TEST_NGINX_BINARY=/tmp/nginx-gridfs/sbin/nginx prove -r t/
 ci/mongodb.sh
 ci/gridfs.sh /tmp/nginx-gridfs/sbin/nginx
+ci/blocking.sh /tmp/nginx-gridfs/sbin/nginx
 ```
 
 `t/` needs no database: it asks which configurations are accepted and
@@ -169,6 +177,11 @@ it; the workflow still runs the end-to-end check on Linux only.  The same
 goes for a Linux the Ubuntu build is not made for: with `MONGO_FROM_PATH`
 set, `ci/mongodb.sh` takes `mongod` and the tools from `PATH`, which is how
 it runs on Rocky Linux 9 with MongoDB's archives for RHEL 9.
+
+`ci/blocking.sh` puts `ci/slowmongo.py` between nginx and that server, a
+proxy that holds every reply to a query back, and measures how long an
+unrelated request waits behind a download in a single worker.  It needs
+python3.
 
 ## License
 

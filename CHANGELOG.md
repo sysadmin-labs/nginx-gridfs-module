@@ -15,6 +15,17 @@ Newest first.  Dates are release dates.
 
 ### Added
 
+- CI: `ci/blocking.sh` and the Blocking workflow measure what a slow
+  MongoDB does to the rest of a worker.  `ci/slowmongo.py` sits between
+  nginx and mongod and holds every reply to a `find` or `getMore` back
+  for two seconds; with one worker, a `return 200` in another location
+  then waited 3938 to 3968 ms on Rocky Linux 9, the whole four seconds of
+  the download it queued behind, in every one of 13 runs, and 3500 to
+  3519 ms after the client of that download had already hung up.  Two
+  downloads at once took 4 and 8 seconds.  The workflow expects this,
+  `BLOCKING_EXPECT=blocks`, and fails when the measurement says otherwise
+  in either direction; the change that takes the reads off the event
+  loop turns the expectation round in the same commit.
 - CI: `ci/mongodb.sh` takes `mongod` and the tools from `PATH` when
   `MONGO_FROM_PATH` is set, for a Linux the pinned Ubuntu archives are
   not built for.  The continuous integration does not set it.
