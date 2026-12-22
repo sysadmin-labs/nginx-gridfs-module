@@ -133,9 +133,14 @@ small files are what this is good for.  `ci/blocking.sh` measures it: with
 one worker and a MongoDB that takes two seconds per query, a request for a
 location that never asks MongoDB anything waits the four seconds of the
 whole download, and it still does after the client of that download has
-hung up.  A request also holds as much memory
-as the part of the file it asks for -- the buffers are sent as they are
-read, but they cannot be reused until the client has taken them.
+hung up.
+
+Memory does not grow with the file.  A request has one buffer of one
+chunk, 255 KiB for files written with the default chunk size, and the next
+chunk is read into it only once the client has taken the last one.  A slow
+client therefore makes the download slow, not the worker big: one client
+reading a 16.8 MB file at 2 MB/s grows the worker by about 700 kB, the
+module's buffer and the reply libmongoc reads the chunk into.
 
 ## Building
 
@@ -165,6 +170,7 @@ ci/build.sh 1.30.5 /tmp/nginx-gridfs
 TEST_NGINX_BINARY=/tmp/nginx-gridfs/sbin/nginx prove -r t/
 ci/mongodb.sh
 ci/gridfs.sh /tmp/nginx-gridfs/sbin/nginx
+ci/memory.sh /tmp/nginx-gridfs/sbin/nginx
 ci/blocking.sh /tmp/nginx-gridfs/sbin/nginx
 ```
 
@@ -172,10 +178,12 @@ ci/blocking.sh /tmp/nginx-gridfs/sbin/nginx
 refused, and what a request gets for a key that cannot name a file.
 
 `ci/gridfs.sh` is the one that looks at the product.  `ci/mongodb.sh` puts a
-server and two files in `ci-work/` -- one small enough for a single GridFS
-chunk, one far bigger -- and then the files are fetched through nginx and
-compared byte for byte, with the ranges, the content type, the ETag, a HEAD
-request, and ten requests at once.
+server and its files in `ci-work/`: one small enough for a single GridFS
+chunk, one of four chunks, one of 16.8 MB, and a record that claims more
+bytes than its chunks hold.  The files are then fetched through nginx
+and compared byte for byte, with ranges on either side of a chunk
+boundary, the content type, the ETag, a HEAD request, a slow client, one
+that hangs up, and ten requests at once.
 
 On Linux the server and `mongofiles` come from MongoDB's own archives,
 pinned by digest in `.github/versions.env`, because MongoDB is not a
@@ -186,6 +194,10 @@ it; the workflow still runs the end-to-end check on Linux only.  The same
 goes for a Linux the Ubuntu build is not made for: with `MONGO_FROM_PATH`
 set, `ci/mongodb.sh` takes `mongod` and the tools from `PATH`, which is how
 it runs on Rocky Linux 9 with MongoDB's archives for RHEL 9.
+
+`ci/memory.sh` serves a 16.8 MB file to a client that reads 2 MB a second
+and compares the worker's peak resident size during that download with
+its size before; it needs Linux, the numbers come out of `/proc`.
 
 `ci/blocking.sh` puts `ci/slowmongo.py` between nginx and that server, a
 proxy that holds every reply to a query back, and measures how long an

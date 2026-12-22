@@ -6,6 +6,17 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- A request held as much memory as the part of the file it asked for.
+  Every chunk was read into a new buffer and handed on whether or not the
+  client had taken the previous one, so a slow client made the worker hold
+  the whole file: serving 16.8 MB to a client reading 2 MB/s, the worker
+  grew by 16740 kB.  A request now has one buffer, and the next chunk is
+  read into it once the client has taken all of it; the same download
+  grows the worker by 584 to 732 kB.  `ci/memory.sh` measures that through
+  the worker's peak resident size and fails above four chunk sizes, and
+  `ci/gridfs.sh` sends a file to a slow client, through `limit_rate`, and
+  to one that hangs up halfway, where the error log now says how much of
+  the body was read.
 - Every request sent two `listIndexes` to MongoDB before it looked for the
   file: `mongoc_client_get_gridfs()` makes sure of the GridFS indexes on
   each call, and on a collection that does not exist it creates it, so a

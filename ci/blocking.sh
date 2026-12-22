@@ -86,9 +86,17 @@ python3 -I "$SRC/ci/slowmongo.py" "$PROXY_PORT" "$MONGO_PORT" "$DELAY" \
 proxy_pid=$!
 
 ngx_started=
+# Waits for the master to be gone, so that a run straight after this one
+# does not find the port still taken.
 cleanup() {
 	if [ -n "$ngx_started" ] && [ -f "$WORK/logs/nginx.pid" ]; then
-		kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
+		_pid=$(cat "$WORK/logs/nginx.pid")
+		kill -QUIT "$_pid" 2>/dev/null || true
+		_w=0
+		while kill -0 "$_pid" 2>/dev/null && [ "$_w" -lt 400 ]; do
+			sleep 0.05
+			_w=$((_w + 1))
+		done
 	fi
 	kill "$proxy_pid" 2>/dev/null || true
 }

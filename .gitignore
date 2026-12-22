@@ -1,8 +1,8 @@
 # created by the test suite
 t/servroot/
 
-# created by ci/build.sh, ci/mongodb.sh, ci/reload.sh, ci/gridfs.sh and
-# ci/blocking.sh
+# created by ci/build.sh, ci/mongodb.sh, ci/reload.sh, ci/gridfs.sh,
+# ci/memory.sh and ci/blocking.sh
 ci-work/
 # created by the sanitizer workflow
 sanlog/

@@ -102,6 +102,14 @@ http {
             gridfs $DB field=_id type=objectid;
         }
 
+        # nginx's own rate limit, which holds the connection back with a
+        # timer of its own rather than with a full socket.
+        location /limited/ {
+            mongo mongodb://127.0.0.1:$MONGO_PORT/?serverSelectionTimeoutMS=2000;
+            gridfs $DB field=_id type=objectid;
+            limit_rate 2m;
+        }
+
         location /other/ {
             mongo mongodb://127.0.0.1:$MONGO_PORT/?serverSelectionTimeoutMS=2000;
             gridfs $DB field=_id type=objectid root_collection=ngxnothing;
@@ -118,9 +126,18 @@ EOF
 	{ cat "$WORK/out/t.log"; exit 1; }
 "$NGINX" -c "$WORK/conf/nginx.conf" -p "$WORK"
 
+# Waits for the master to be gone, so that a run straight after this one
+# does not find the port still taken.
 cleanup() {
-	[ -f "$WORK/logs/nginx.pid" ] &&
-		kill -QUIT "$(cat "$WORK/logs/nginx.pid")" 2>/dev/null || true
+	if [ -f "$WORK/logs/nginx.pid" ]; then
+		_pid=$(cat "$WORK/logs/nginx.pid")
+		kill -QUIT "$_pid" 2>/dev/null || true
+		_w=0
+		while kill -0 "$_pid" 2>/dev/null && [ "$_w" -lt 200 ]; do
+			sleep 0.05
+			_w=$((_w + 1))
+		done
+	fi
 }
 trap cleanup EXIT INT TERM
 
@@ -152,6 +169,29 @@ if [ "$code" = 200 ] && cmp -s "$WORK/out/large.bin" "$MONGO_LARGE"; then
 else
 	note "code $code, $(wc -c < "$WORK/out/large.bin" | tr -d ' ') of $large_len bytes"
 	cmp "$WORK/out/large.bin" "$MONGO_LARGE" 2>&1 | head -2 | sed 's/^/  /' >&2
+fi
+
+# The body is read one buffer at a time, and the next read waits until the
+# client has taken the last one.  These two make it wait: a client that
+# reads slowly, and nginx's limit_rate, which delays the connection with a
+# timer instead of a full socket buffer.  Either way all of it has to
+# arrive, in order.
+echo "--- a client slower than the database ---"
+code=$(curl -s -o "$WORK/out/slowclient.bin" -w '%{http_code}' --max-time 60 \
+	--limit-rate 1M "http://127.0.0.1:$PORT/id/$LARGE_ID" || true)
+if [ "$code" = 200 ] && cmp -s "$WORK/out/slowclient.bin" "$MONGO_LARGE"; then
+	echo "  $large_len bytes at a megabyte a second, byte for byte"
+else
+	note "code $code, $(wc -c < "$WORK/out/slowclient.bin" | tr -d ' ') of $large_len bytes"
+fi
+
+echo "--- a location with limit_rate ---"
+code=$(curl -s -o "$WORK/out/limited.bin" -w '%{http_code}' --max-time 60 \
+	"http://127.0.0.1:$PORT/limited/$LARGE_ID" || true)
+if [ "$code" = 200 ] && cmp -s "$WORK/out/limited.bin" "$MONGO_LARGE"; then
+	echo "  $large_len bytes through limit_rate 2m, byte for byte"
+else
+	note "code $code, $(wc -c < "$WORK/out/limited.bin" | tr -d ' ') of $large_len bytes"
 fi
 
 echo "--- the content type comes out of the file's own record ---"
@@ -430,11 +470,29 @@ else
 	note "$bad were not 200, $wrong differed"
 fi
 
+# A client that reads a little and is gone.  The body waits for it with
+# the next read, so the module sees the connection close and stops; the
+# log says how far it got.  big.bin, because large.bin fits into the
+# socket buffers of a loopback connection whole and is sent before the
+# client has gone.
 echo "--- a client that hangs up in the middle ---"
-curl -s --max-time 0.1 "http://127.0.0.1:$PORT/id/$LARGE_ID" -o /dev/null \
-	2>/dev/null || true
-sleep 1
-echo "  the worker is supposed to survive this, see the log check below"
+BIG_ID=${MONGO_BIG_ID:?no big.bin in paths.env, run ci/mongodb.sh again}
+curl -s --max-time 0.5 --limit-rate 100K "http://127.0.0.1:$PORT/id/$BIG_ID" \
+	-o /dev/null 2>/dev/null || true
+stopped() {
+	grep -q "gridfs: _id \"$BIG_ID\" stopped after" "$WORK/logs/error.log"
+}
+w=0
+while ! stopped && [ "$w" -lt 400 ]; do
+	sleep 0.05
+	w=$((w + 1))
+done
+if stopped; then
+	grep "gridfs: _id \"$BIG_ID\" stopped after" "$WORK/logs/error.log" |
+		tail -1 | sed 's/.*gridfs: /  /; s/ while .*//; s/, client.*//'
+else
+	note "no line in the log that the download stopped"
+fi
 
 echo "--- the worker is still there ---"
 alive=$(curl -s --max-time 5 "http://127.0.0.1:$PORT/alive" || true)

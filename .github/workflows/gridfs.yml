@@ -38,11 +38,14 @@ jobs:
           . .github/versions.env
           ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
 
-      - name: Start a MongoDB with two files in it
+      - name: Start a MongoDB with the test files in it
         run: ci/mongodb.sh
 
       - name: Serve them and compare
         run: ci/gridfs.sh "$HOME/nginx/sbin/nginx"
+
+      - name: Memory of a worker serving a slow client
+        run: ci/memory.sh "$HOME/nginx/sbin/nginx"
 
       - name: What mongod said, if something failed
         if: failure()

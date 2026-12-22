@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# Put a MongoDB where the tests can reach it, with two files in GridFS.
+# Put a MongoDB where the tests can reach it, with the test files in GridFS.
 #
 # usage: ci/mongodb.sh
 #
@@ -130,7 +130,7 @@ fi
 
 echo "ci/mongodb.sh: mongod is up on port $PORT"
 
-# ------------------------------------------------------------- the two files
+# ----------------------------------------------------------------- the files
 #
 # One small enough to live in a single GridFS chunk and one far bigger, so
 # that reading across chunk boundaries is part of what the tests ask.  The
@@ -146,6 +146,14 @@ echo "ci/mongodb.sh: mongod is up on port $PORT"
 # it back into a one-chunk file.
 
 seq 1 100 > "$WORK/small.txt"
+
+# big.bin, 16.8 MB, is for ci/memory.sh: big enough that a worker holding
+# all of it for one slow client shows, next to the two buffers it is
+# supposed to hold.
+awk 'BEGIN {
+	for (i = 0; i < 280000; i++)
+		printf "%07d-the quick brown fox jumps over the lazy dog-%07d\n", i, i
+}' > "$WORK/big.bin"
 awk 'BEGIN {
 	for (i = 0; i < 14000; i++)
 		printf "%07d-the quick brown fox jumps over the lazy dog-%07d\n", i, i
@@ -178,6 +186,9 @@ done
 
 "$MONGOFILES" --uri "$uri" --db "$DB" --quiet \
 	put large.bin --local "$WORK/large.bin" > /dev/null
+
+"$MONGOFILES" --uri "$uri" --db "$DB" --quiet \
+	put big.bin --local "$WORK/big.bin" > /dev/null
 
 # The same bytes once more, under a record that is made to lie about them
 # further down.
@@ -226,10 +237,11 @@ plain_id=$(oid_of plain.txt)
 meta_id=$(oid_of meta.txt)
 evil_id=$(oid_of evil.txt)
 lies_id=$(oid_of lies.bin)
+big_id=$(oid_of big.bin)
 
 for pair in "small.txt:$small_id" "large.bin:$large_id" \
 	"plain.txt:$plain_id" "meta.txt:$meta_id" "evil.txt:$evil_id" \
-	"lies.bin:$lies_id"
+	"lies.bin:$lies_id" "big.bin:$big_id"
 do
 	if [ -z "${pair#*:}" ]; then
 		echo "ci/mongodb.sh: no object id for ${pair%%:*} in fs.files" >&2
@@ -313,4 +325,6 @@ MONGO_CHUNK_SIZE=$chunk_size
 MONGODUMP=$MONGODUMP
 MONGO_PLAIN_ID=$plain_id
 MONGO_LIES_ID=$lies_id
+MONGO_BIG=$WORK/big.bin
+MONGO_BIG_ID=$big_id
 EOF
