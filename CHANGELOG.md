@@ -18,6 +18,12 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- CI: a worker that exited with an error code passed every driver.  They
+  looked for a worker that died by a signal, and ThreadSanitizer ends one
+  with exit code 66, which nginx logs as a notice: with `blocked++` taken
+  out of the post, ThreadSanitizer took two workers down and
+  `ci/blocking.sh` was green.  `ci/gridfs.sh`, `ci/memory.sh`,
+  `ci/blocking.sh` and `ci/reload.sh` fail on it now.
 - A request held as much memory as the part of the file it asked for.
   Every chunk was read into a new buffer and handed on whether or not the
   client had taken the previous one, so a slow client made the worker hold

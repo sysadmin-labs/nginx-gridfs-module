@@ -610,7 +610,7 @@ does-not-block)
 	;;
 esac
 
-if grep -E '\[alert\]|\[emerg\]|exited on signal|has been waiting' \
+if grep -E '\[alert\]|\[emerg\]|exited on signal|exited with code [1-9]|has been waiting' \
 	"$WORK/logs/error.log"
 then
 	note "the log carries an alert, an emerg or a worker that died"

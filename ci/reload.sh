@@ -222,8 +222,8 @@ else
 fi
 
 echo "--- no worker died by signal ---"
-if grep -qE 'exited on signal|SIGSEGV|SIGABRT|SIGBUS' "$WORK/logs/error.log" 2> /dev/null; then
-	grep -nE 'exited on signal|SIGSEGV|SIGABRT|SIGBUS' "$WORK/logs/error.log" | head -5 >&2
+if grep -qE 'exited on signal|exited with code [1-9]|SIGSEGV|SIGABRT|SIGBUS' "$WORK/logs/error.log" 2> /dev/null; then
+	grep -nE 'exited on signal|exited with code [1-9]|SIGSEGV|SIGABRT|SIGBUS' "$WORK/logs/error.log" | head -5 >&2
 	note "see the lines above"
 else
 	echo "  none"

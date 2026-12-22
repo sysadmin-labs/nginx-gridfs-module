@@ -503,7 +503,7 @@ else
 fi
 
 echo "--- nothing in the error log that should not be there ---"
-if grep -E '\[alert\]|\[emerg\]|exited on signal' "$WORK/logs/error.log"; then
+if grep -E '\[alert\]|\[emerg\]|exited on signal|exited with code [1-9]' "$WORK/logs/error.log"; then
 	note "the log carries an alert, an emerg or a worker that died"
 else
 	echo "  no alert, no emerg, no signal"

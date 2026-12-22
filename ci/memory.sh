@@ -231,7 +231,7 @@ if [ "$grew" -gt "$limit" ]; then
 	note "the worker grew by $grew kB for one slow client"
 fi
 
-if grep -E '\[alert\]|\[emerg\]|exited on signal' "$WORK/logs/error.log"; then
+if grep -E '\[alert\]|\[emerg\]|exited on signal|exited with code [1-9]' "$WORK/logs/error.log"; then
 	note "the log carries an alert, an emerg or a worker that died"
 fi
 
