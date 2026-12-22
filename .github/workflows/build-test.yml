@@ -60,6 +60,33 @@ jobs:
           TEST_NGINX_NO_SHUFFLE=1 \
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
 
+  nothreads:
+    name: nginx without threads
+    needs: pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Without --with-threads the module has no thread pool to hand its reads
+    # to; it has to build all the same and read in the worker, the way it
+    # does with gridfs_thread_pool off.  t/nothreads.t runs here and only
+    # here, t/threads.t skips itself.
+    env:
+      CI_NO_THREADS: '1'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          packages: libmongoc-dev libbson-dev
+
+      - name: Build nginx without threads
+        run: ci/build.sh '${{ needs.pins.outputs.version }}' "$HOME/nginx"
+
+      - name: Run the test suite
+        run: |
+          TEST_NGINX_NO_SHUFFLE=1 \
+            TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
+
   dynamic:
     name: loadable module
     needs: pins

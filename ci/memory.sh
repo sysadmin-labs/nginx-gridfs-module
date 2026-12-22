@@ -7,6 +7,8 @@
 #
 #     MEMORY_PORT   nginx, 18570 by default
 #     MEMORY_RATE   what curl reads per second, --limit-rate, 2M
+#     MEMORY_THREADS  threads of the pool the reads are made in, 1; only
+#                   for an nginx built with threads
 #     MONGO_PORT    the mongod of ci/mongodb.sh, 17017
 #
 # Needs the MongoDB ci/mongodb.sh sets up, and Linux: the numbers come out
@@ -27,6 +29,16 @@
 # growth was 584 to 732 kB, 2.3 to 2.9 chunks; reading on regardless of
 # the client, it was 16740 kB, the whole file.  Four chunks lies between
 # the two with room on both sides.
+#
+# With threads the reads are made in a thread pool of one thread.  glibc
+# gives every thread that allocates its own arena, and an arena keeps what
+# libmongoc freed in it for the next allocation, about two chunks.  So a
+# worker grows once by about that much for every thread of the pool that
+# has made a read: measured 768 kB with one thread, 1028 with two, 1792
+# with four, 4160 with eight and 16680 with thirty-two, and 17232 kB with
+# thirty-two for a file twice as big.  That is bounded by the threads, not
+# by the file, but with the default pool of 32 threads it is as big as
+# this file and the measurement could not tell the two apart.
 #
 # VmHWM is reset through /proc/<pid>/clear_refs right before the download,
 # so the figure is the peak of this download and nothing else, measured by
@@ -71,6 +83,14 @@ if [ "$(id -u)" = 0 ]; then
 	ngx_user="user root $(id -gn);"
 fi
 
+# A pool of its own, so that the number of threads is known, see above.
+ngx_pool=
+loc_pool=
+if "$NGINX" -V 2>&1 | grep -q -- --with-threads; then
+	ngx_pool="thread_pool gridfsmem threads=${MEMORY_THREADS:-1};"
+	loc_pool="gridfs_thread_pool gridfsmem;"
+fi
+
 ngx_load=
 if [ -n "${GRIDFS_LOAD_MODULE:-}" ]; then
 	ngx_load="load_module $GRIDFS_LOAD_MODULE;"
@@ -82,6 +102,7 @@ $ngx_user
 daemon on;
 master_process on;
 worker_processes 1;
+$ngx_pool
 pid $WORK/logs/nginx.pid;
 error_log $WORK/logs/error.log info;
 events { worker_connections 64; }
@@ -100,6 +121,7 @@ http {
         location /id/ {
             mongo mongodb://127.0.0.1:$MONGO_PORT/?serverSelectionTimeoutMS=5000;
             gridfs $DB field=_id type=objectid;
+            $loc_pool
         }
 
         location = /alive {

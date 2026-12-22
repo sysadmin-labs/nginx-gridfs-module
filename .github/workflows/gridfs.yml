@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   gridfs:
-    name: files out of a real GridFS
+    name: files out of a real GridFS, ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     # t/ can say which configurations are accepted and what happens for a
@@ -23,7 +23,19 @@ jobs:
     # database.  Whether a file comes back byte for byte, whether a range
     # request answers with the right slice, and whether the content type and
     # the ETag come out of the file's own record: that needs a server with
-    # something in it, which is this job.
+    # something in it, which is this job.  Once with the reads in nginx's
+    # thread pool and once in an nginx built without threads, where they
+    # are made in the worker.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: thread pool
+            no-threads: ''
+          - name: nginx without threads
+            no-threads: '1'
+    env:
+      CI_NO_THREADS: ${{ matrix.no-threads }}
 
     steps:
       - uses: actions/checkout@v7

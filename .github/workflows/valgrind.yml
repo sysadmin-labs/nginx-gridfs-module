@@ -17,7 +17,7 @@ jobs:
   valgrind:
     name: run the suite under valgrind
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     # slow, and a pull request is already covered by Build & Test
     if: github.event_name != 'pull_request'
 
@@ -40,9 +40,37 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee valgrind.log
 
-      - name: No findings allowed
+      # The suite does not reach a database; the drivers do, and they start
+      # nginx themselves, so they get one that runs under valgrind.  See
+      # ci/valgrind-nginx.sh.
+      - name: Start a MongoDB with the test files in it
+        if: always()
+        run: ci/mongodb.sh
+
+      - name: Serve the files with nginx under valgrind
+        if: always()
         run: |
-          if grep -niE "invalid read|invalid write|definitely lost|indirectly lost|uninitialised|uninitialized value|conditional jump|mismatched free" valgrind.log; then
+          VALGRIND_NGINX="$HOME/nginx/sbin/nginx" VALGRIND_LOG="$PWD/vglog" \
+            ci/gridfs.sh ci/valgrind-nginx.sh
+
+      - name: A slow MongoDB with nginx under valgrind
+        if: always()
+        run: |
+          VALGRIND_NGINX="$HOME/nginx/sbin/nginx" VALGRIND_LOG="$PWD/vglog" \
+            BLOCKING_EXPECT=does-not-block BLOCKING_RUNS=2 \
+            ci/blocking.sh ci/valgrind-nginx.sh
+
+      - name: No findings allowed
+        if: always()
+        run: |
+          : > vgfindings.txt
+          [ -e valgrind.log ] && cat valgrind.log >> vgfindings.txt
+          for f in vglog/*; do
+            [ -e "$f" ] || continue
+            echo "== $f ==" >> vgfindings.txt
+            cat "$f" >> vgfindings.txt
+          done
+          if grep -niE "invalid read|invalid write|definitely lost|indirectly lost|uninitialised|uninitialized value|conditional jump|mismatched free" vgfindings.txt; then
             echo "valgrind reported the lines above" >&2
             exit 1
           fi

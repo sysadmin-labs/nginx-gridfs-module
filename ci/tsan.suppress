@@ -1,0 +1,58 @@
+# ThreadSanitizer suppressions for the TSan job, see .github/workflows/
+# sanitizers.yml.  Each one says why it is there.
+#
+# race_top, not race: a "race:" suppression matches a function anywhere in
+# either stack, and every access this module makes in a thread has
+# ngx_thread_pool_cycle() under it, every completion handler
+# ngx_thread_pool_handler().  race_top matches the innermost frame only, so
+# what is left out is nginx's own code and nothing that calls into this
+# module.  None of them names a function of this module: a report in
+# ngx_http_gridfs_* stays a finding.
+
+# nginx's thread pool.  A finished task goes back to the event loop through
+# a list under ngx_spinlock(), whose unlock is a plain store that
+# ThreadSanitizer does not take for a release, so the list, the lock and
+# the notify event are reported whenever one thread adds to the list while
+# the event loop takes from it.  What the task carries is not: the loop is
+# woken through an eventfd, and ThreadSanitizer orders what one thread did
+# before its write() to the descriptor before what the loop does after its
+# read(), so the module's context is checked across the hand-over without
+# anything marked in its code.
+race_top:ngx_thread_pool_cycle
+race_top:ngx_thread_pool_handler
+race_top:ngx_thread_pool_exit_handler
+race_top:ngx_thread_task_post
+race_top:ngx_spinlock
+race_top:ngx_epoll_notify
+race_top:ngx_epoll_notify_handler
+
+# nginx's thread pool logs at debug level from its threads, which reads
+# the cached time the event loop updates.  nginx core, and only in a debug
+# build.
+race_top:ngx_time_update
+race_top:ngx_log_error_core
+
+# ngx_thread_pool_destroy() does not join the threads: each one clears a
+# plain variable on its way out and the event loop polls it.  So the
+# mutex and condition it then destroys, and the cycle pool a worker, or a
+# process without a master as Test::Nginx runs it, frees at exit, are
+# reported against what the threads last did with them.  The innermost
+# frame is pthread_mutex_destroy() or free() there, so these have to be
+# race: suppressions.  ngx_worker_process_exit() also calls the module's
+# exit_worker, which destroys the pools of clients; it runs after the
+# thread pools are gone, nginx's core modules exit first, so no thread of
+# the pool is left to race with it.
+race:ngx_thread_pool_destroy
+race:ngx_master_process_exit
+race:ngx_worker_process_exit
+
+# libmongoc and libbson come from the distribution, built without
+# ThreadSanitizer.  Their own synchronisation, the atomics that count the
+# references to a topology description among them, is invisible here, so
+# what they free and copy between their monitor threads and a thread of
+# the pool comes out as races that are not.  This ignores what the two
+# libraries do through the intercepted functions; every access the
+# module makes itself, its copy of a chunk into the buffer among them, is
+# still checked.
+called_from_lib:libmongoc-1.0.so.0
+called_from_lib:libbson-1.0.so.0

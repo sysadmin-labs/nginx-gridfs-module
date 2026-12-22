@@ -61,8 +61,13 @@ location /files/ {
 
 That is the form to prefer, and the only way to reach everything the driver
 can be told -- TLS, read preferences, the authentication source, and above
-all `serverSelectionTimeoutMS`, which is **30 seconds by default and is
-waited out in the worker**.
+all the two timeouts.  `serverSelectionTimeoutMS` is 30 seconds by default.
+`socketTimeoutMS`, how long one read may wait for an answer, is five
+minutes in libmongoc; where the URI does not say, this module sets it to
+**30 seconds**, because a read that waits holds a thread of the pool, and
+a reload waits for it (see `gridfs_thread_pool`).  libmongoc retries a read
+that timed out once, so a read gives up after about twice the value.
+`socketTimeoutMS=0` means libmongoc's five minutes, not no limit.
 
 Two or more arguments are a replica set, the first word being its name:
 
@@ -116,6 +121,65 @@ missing or holds a different number of bytes than the record says ends
 the response there, with the chunk named in the error log, rather than
 sending a body with a hole in it.
 
+### gridfs_thread_pool
+
+**syntax:** `gridfs_thread_pool <name>|off`
+
+**default:** `gridfs_thread_pool default` in an nginx built
+`--with-threads`, `off` otherwise
+
+**context:** http, server, location
+
+The thread pool MongoDB is asked from.  libmongoc is a blocking library,
+so the lookup of a file and every read of its chunks are handed to a
+thread of this pool, and the worker goes on serving everything else
+meanwhile; when a read is back, the worker sends what it read.  The pool
+is nginx's own, defined with `thread_pool` in the main context;
+`default`, 32 threads with a queue of 65536, needs no definition.
+
+```nginx
+thread_pool gridfs threads=8 max_queue=64;
+
+http {
+    gridfs_thread_pool gridfs;
+    ...
+}
+```
+
+`off` asks MongoDB in the worker, as the module always did before: a
+worker waiting for MongoDB serves nothing else then, not even a location
+that never asks MongoDB anything.  An nginx built without threads has
+only `off`, and says so in the log once whenever the configuration is
+read, at the start and on a reload.
+
+What a thread pool changes:
+
+- A request whose lookup finds the queue full is answered **503** at once,
+  and nginx logs the queue overflow.  A read further into a file that
+  finds the queue full, or no free connection to MongoDB, is tried again
+  50 ms later: the header is out by then, and a moment of congestion is no
+  reason to cut a download off.
+- A read in flight cannot be called off.  When the client hangs up, the
+  module notices while the read is out, and stops once it is back:
+  nothing more is read for that request, and the log says how much of the
+  body it got.  Until then the thread and one connection to MongoDB are
+  taken, at most for `socketTimeoutMS`.
+- A reload or a stop waits for the reads in flight in the same way.  With
+  `worker_shutdown_timeout`, an old worker closes its downloads after that
+  time and is gone once the read in flight is back.
+- A connection of the URI's pool is taken for one lookup or one read and
+  given back right after, not held for the whole download, so a slow
+  client holds no connection to MongoDB at all.  Give `maxPoolSize` at
+  least as many as the threads of the pool, so that no thread finds them
+  all taken.
+- glibc gives each thread that allocates an arena of its own, and an
+  arena keeps what was freed in it.  So a worker grows once by about two
+  chunks, half a megabyte, for every thread of the pool that has made a
+  read, 16 MB with the 32 threads of `default`; that is bounded by the
+  threads and does not grow with the files or the requests.
+  `MALLOC_ARENA_MAX` limits it, at the price of the threads sharing
+  arenas.
+
 ## What it does not do
 
 Writing.  This serves files; `mongofiles`, a driver, or anything else puts
@@ -127,13 +191,19 @@ is sent, which a server is allowed to do.  Answering it properly means
 building a `multipart/byteranges` body out of a file that is read across a
 network.
 
-Reading is synchronous: libmongoc is a blocking library, and a worker
-fetching a file is not serving anything else meanwhile.  Several workers and
-small files are what this is good for.  `ci/blocking.sh` measures it: with
-one worker and a MongoDB that takes two seconds per query, a request for a
-location that never asks MongoDB anything waits the four seconds of the
-whole download, and it still does after the client of that download has
-hung up.
+Waiting without a thread.  With `gridfs_thread_pool off`, or in an nginx
+built without threads, a worker fetching a file is not serving anything
+else meanwhile.  `ci/blocking.sh` measures it: with one worker and a
+MongoDB that takes two seconds per query, a request for a location that
+never asks MongoDB anything waits the four seconds of the whole download.
+With the thread pool it is answered in a millisecond.
+
+Being the simplest way to put GridFS behind nginx.  A small HTTP service
+that reads GridFS with any MongoDB driver, with nginx in front of it
+through `proxy_pass`, leaves nginx nothing to wait for: proxying is
+non-blocking in nginx from the start, and nginx buffers what the service
+sends.  Where a separate service is acceptable, that is often the more
+straightforward setup, and this module is then not needed.
 
 Memory does not grow with the file.  A request has one buffer of one
 chunk, 255 KiB for files written with the default chunk size, and the next
@@ -174,6 +244,10 @@ ci/memory.sh /tmp/nginx-gridfs/sbin/nginx
 ci/blocking.sh /tmp/nginx-gridfs/sbin/nginx
 ```
 
+`ci/build.sh` builds nginx `--with-threads`; `CI_NO_THREADS=1` builds it
+without, and `t/threads.t` and `t/nothreads.t` each skip themselves on the
+other.
+
 `t/` needs no database: it asks which configurations are accepted and
 refused, and what a request gets for a key that cannot name a file.
 
@@ -197,12 +271,23 @@ it runs on Rocky Linux 9 with MongoDB's archives for RHEL 9.
 
 `ci/memory.sh` serves a 16.8 MB file to a client that reads 2 MB a second
 and compares the worker's peak resident size during that download with
-its size before; it needs Linux, the numbers come out of `/proc`.
+its size before; it needs Linux, the numbers come out of `/proc`.  With
+threads it reads through a pool of one thread, for the reason given under
+`gridfs_thread_pool`.
 
 `ci/blocking.sh` puts `ci/slowmongo.py` between nginx and that server, a
 proxy that holds every reply to a query back, and measures how long an
-unrelated request waits behind a download in a single worker.  It needs
-python3.
+unrelated request waits behind a download in a single worker, two slow
+downloads at once, a full queue, a client that hangs up mid-file,
+`socketTimeoutMS`, and a reload during a download.  `BLOCKING_EXPECT`
+says whether the worker is expected to block, `does-not-block` with the
+thread pool, `blocks` without; `BLOCKING_THREAD_POOL=off` measures `off`
+in an nginx with threads.  It needs python3.
+
+The sanitizer workflow runs `t/`, `ci/gridfs.sh` and `ci/blocking.sh`
+under ASan and UBSan, and once more under ThreadSanitizer, with what is
+left out of that and why in `ci/tsan.suppress`.  The valgrind workflow
+runs the same drivers with `ci/valgrind-nginx.sh` in place of nginx.
 
 ## License
 

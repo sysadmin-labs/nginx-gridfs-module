@@ -83,6 +83,25 @@
  */
 #define NGX_HTTP_GRIDFS_READ_MIN          262144
 
+/* socketTimeoutMS when the URI does not say.  libmongoc's own default is
+ * five minutes, and a read that waits that long holds a thread of the pool
+ * that long, and a reload with it.  A URI that says socketTimeoutMS=0 gets
+ * libmongoc's five minutes as well, not a read without end: libmongoc
+ * takes a zero for "not set".  What a URI says is kept as it stands.
+ */
+#define NGX_HTTP_GRIDFS_SOCKET_TIMEOUT    30000
+
+/* How often a read that is waited for in a thread says so in the log, and
+ * what keeps a worker that is shutting down from leaving before the read
+ * is back: a worker exits as soon as no timer is left.
+ */
+#define NGX_HTTP_GRIDFS_TASK_TIMER        60000
+
+/* How long a read waits before it is posted again when the queue of the
+ * thread pool was full, or no client of the pool was free.
+ */
+#define NGX_HTTP_GRIDFS_RETRY             50
+
 
 typedef struct {
     ngx_str_t   host;
@@ -105,6 +124,11 @@ typedef struct {
     char                  *files;       /* "<root_collection>.files" */
     char                  *chunks;      /* "<root_collection>.chunks" */
     mongoc_client_pool_t  *pool;        /* per worker, see init_worker */
+
+    ngx_flag_t             threads;     /* gridfs_thread_pool, not off */
+#if (NGX_THREADS)
+    ngx_thread_pool_t     *thread_pool;
+#endif
 } ngx_http_gridfs_loc_conf_t;
 
 
@@ -116,8 +140,13 @@ typedef struct {
  * back.  Everything that touches the request, its pool or the log is done
  * by the caller, before and after.
  */
-typedef struct {
+typedef struct ngx_http_gridfs_ctx_s  ngx_http_gridfs_ctx_t;
+
+typedef void (*ngx_http_gridfs_work_pt)(ngx_http_gridfs_ctx_t *ctx);
+
+struct ngx_http_gridfs_ctx_s {
     ngx_http_gridfs_loc_conf_t  *conf;
+    ngx_http_gridfs_work_pt      work;       /* lookup or read, for a thread */
 
     bson_t                       filter;     /* which file, by the key */
     bson_t                      *file;       /* its record in <root>.files */
@@ -144,10 +173,30 @@ typedef struct {
     int64_t                      end;
     ngx_buf_t                   *buf;        /* the one buffer of the body */
 
+#if (NGX_THREADS)
+    ngx_thread_task_t           *task;       /* one per request, reused */
+#endif
+    ngx_event_t                  retry;      /* a post the pool refused */
+
     unsigned                     filter_set:1;
     unsigned                     id_set:1;
     unsigned                     filled:1;   /* buf holds a read not sent */
-} ngx_http_gridfs_ctx_t;
+
+    /* A task of this request is in a thread.  The event loop sets it before
+     * the post and clears it in the completion handler, and leaves every
+     * field above alone while it is set; the thread touches nothing but
+     * those fields and the buffer.  A debug build checks it on both sides.
+     */
+    unsigned                     busy:1;
+
+#if (NGX_DEBUG)
+    /* Set by a thread that found busy clear.  A field of its own, not a
+     * bit: a thread writing a bit would write the word busy and the other
+     * bits are in, which the event loop reads and writes meanwhile.
+     */
+    ngx_uint_t                   misused;
+#endif
+};
 
 
 typedef struct {
@@ -158,6 +207,9 @@ typedef struct {
 static char *ngx_http_gridfs_mongo(ngx_conf_t *cf, ngx_command_t *cmd,
     void *conf);
 static char *ngx_http_gridfs(ngx_conf_t *cf, ngx_command_t *cmd, void *conf);
+static char *ngx_http_gridfs_thread_pool(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf);
+static ngx_int_t ngx_http_gridfs_init(ngx_conf_t *cf);
 static void *ngx_http_gridfs_create_main_conf(ngx_conf_t *cf);
 static void *ngx_http_gridfs_create_loc_conf(ngx_conf_t *cf);
 static char *ngx_http_gridfs_merge_loc_conf(ngx_conf_t *cf, void *parent,
@@ -170,6 +222,12 @@ static ngx_int_t ngx_http_gridfs_header_value_ok(const char *value,
     size_t len);
 static ngx_int_t ngx_http_gridfs_md5_ok(const char *md5);
 static ngx_int_t ngx_http_gridfs_handler(ngx_http_request_t *r);
+static void ngx_http_gridfs_lookup(ngx_http_gridfs_ctx_t *ctx);
+static void ngx_http_gridfs_read(ngx_http_gridfs_ctx_t *ctx);
+static void ngx_http_gridfs_pump(ngx_http_request_t *r,
+    ngx_http_gridfs_ctx_t *ctx);
+static void ngx_http_gridfs_found(ngx_http_request_t *r,
+    ngx_http_gridfs_ctx_t *ctx);
 
 
 static ngx_command_t  ngx_http_gridfs_commands[] = {
@@ -188,13 +246,20 @@ static ngx_command_t  ngx_http_gridfs_commands[] = {
       0,
       NULL },
 
+    { ngx_string("gridfs_thread_pool"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_http_gridfs_thread_pool,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      0,
+      NULL },
+
       ngx_null_command
 };
 
 
 static ngx_http_module_t  ngx_http_gridfs_module_ctx = {
     NULL,                                  /* preconfiguration */
-    NULL,                                  /* postconfiguration */
+    ngx_http_gridfs_init,                  /* postconfiguration */
     ngx_http_gridfs_create_main_conf,      /* create main configuration */
     NULL,                                  /* init main configuration */
     NULL,                                  /* create server configuration */
@@ -257,6 +322,7 @@ ngx_http_gridfs_create_loc_conf(ngx_conf_t *cf)
 
     glcf->field = NGX_CONF_UNSET_UINT;
     glcf->type = NGX_CONF_UNSET_UINT;
+    glcf->threads = NGX_CONF_UNSET;
 
     return glcf;
 }
@@ -268,6 +334,17 @@ ngx_http_gridfs_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_gridfs_loc_conf_t  *prev = parent;
     ngx_http_gridfs_loc_conf_t  *conf = child;
 
+    /* gridfs_thread_pool is inherited through every level, also through a
+     * location that serves nothing of GridFS itself, so it is merged before
+     * the return below.
+     */
+    if (conf->threads == NGX_CONF_UNSET) {
+        conf->threads = prev->threads;
+#if (NGX_THREADS)
+        conf->thread_pool = prev->thread_pool;
+#endif
+    }
+
     /* A location either has a gridfs directive of its own or has nothing to
      * do with this module: the directive is what installs the content
      * handler, so there is no inheriting half a configuration.
@@ -275,6 +352,22 @@ ngx_http_gridfs_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     if (conf->db.len == 0) {
         return NGX_CONF_OK;
     }
+
+    /* With threads, the default pool unless something else was said;
+     * without them there is nothing else to be said, see
+     * ngx_http_gridfs_thread_pool().
+     */
+#if (NGX_THREADS)
+    if (conf->threads == NGX_CONF_UNSET) {
+        conf->threads = 1;
+        conf->thread_pool = ngx_thread_pool_add(cf, NULL);
+        if (conf->thread_pool == NULL) {
+            return NGX_CONF_ERROR;
+        }
+    }
+#else
+    conf->threads = 0;
+#endif
 
     ngx_conf_merge_str_value(conf->root_collection, prev->root_collection,
                              "fs");
@@ -474,6 +567,79 @@ ngx_http_gridfs_mongo(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     }
 
     return NGX_CONF_OK;
+}
+
+
+/* "gridfs_thread_pool <name>|off"
+ *
+ * A name is looked up here and not when the configuration is merged, so
+ * that nginx's "unknown thread pool" names this line and not the end of
+ * the http block.
+ */
+static char *
+ngx_http_gridfs_thread_pool(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+{
+    ngx_http_gridfs_loc_conf_t  *glcf = conf;
+    ngx_str_t                   *value;
+
+    value = cf->args->elts;
+
+    if (glcf->threads != NGX_CONF_UNSET) {
+        return "is duplicate";
+    }
+
+    if (value[1].len == sizeof("off") - 1
+        && ngx_strncmp(value[1].data, "off", sizeof("off") - 1) == 0)
+    {
+        glcf->threads = 0;
+        return NGX_CONF_OK;
+    }
+
+#if (NGX_THREADS)
+
+    glcf->threads = 1;
+    glcf->thread_pool = ngx_thread_pool_add(cf, &value[1]);
+
+    if (glcf->thread_pool == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    return NGX_CONF_OK;
+
+#else
+
+    ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                       "\"gridfs_thread_pool %V\" needs an nginx built "
+                       "with --with-threads; \"off\" is the only value "
+                       "this one takes", &value[1]);
+
+    return NGX_CONF_ERROR;
+
+#endif
+}
+
+
+/* Said once, when the configuration is read: without threads in nginx
+ * every read is made in the worker, as it always was, and that is worth a
+ * line where the start is logged rather than being found out under load.
+ */
+static ngx_int_t
+ngx_http_gridfs_init(ngx_conf_t *cf)
+{
+#if !(NGX_THREADS)
+    ngx_http_gridfs_main_conf_t  *gmcf;
+
+    gmcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_gridfs_module);
+
+    if (gmcf->loc_confs.nelts != 0) {
+        ngx_log_error(NGX_LOG_NOTICE, cf->log, 0,
+                      "gridfs: nginx is built without threads, so MongoDB "
+                      "is asked in the worker and a slow answer holds up "
+                      "everything else that worker serves");
+    }
+#endif
+
+    return NGX_OK;
 }
 
 
@@ -713,6 +879,24 @@ ngx_http_gridfs_init_worker(ngx_cycle_t *cycle)
                           &glcfp[i]->uri, error.message);
             return NGX_ERROR;
         }
+
+        if (!mongoc_uri_has_option(uri, MONGOC_URI_SOCKETTIMEOUTMS)
+            && !mongoc_uri_set_option_as_int32(uri, MONGOC_URI_SOCKETTIMEOUTMS,
+                                               NGX_HTTP_GRIDFS_SOCKET_TIMEOUT))
+        {
+            ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                          "gridfs: cannot set socketTimeoutMS for \"%V\"",
+                          &glcfp[i]->uri);
+            mongoc_uri_destroy(uri);
+            return NGX_ERROR;
+        }
+
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, cycle->log, 0,
+                       "gridfs: socketTimeoutMS %d for \"%V\"",
+                       mongoc_uri_get_option_as_int32(uri,
+                                                  MONGOC_URI_SOCKETTIMEOUTMS,
+                                                  0),
+                       &glcfp[i]->uri);
 
         glcfp[i]->pool = mongoc_client_pool_new_with_error(uri, &error);
 
@@ -1133,6 +1317,19 @@ ngx_http_gridfs_cleanup(void *data)
                       (off_t) (ctx->end - ctx->start + 1));
     }
 
+    if (ctx->retry.timer_set) {
+        ngx_del_timer(&ctx->retry);
+    }
+
+#if (NGX_THREADS)
+    /* Not reached while a task is out: the request is blocked then, and
+     * nginx does not free a blocked request.
+     */
+    if (ctx->task != NULL && ctx->task->event.timer_set) {
+        ngx_del_timer(&ctx->task->event);
+    }
+#endif
+
     if (ctx->filter_set) {
         bson_destroy(&ctx->filter);
     }
@@ -1199,6 +1396,202 @@ ngx_http_gridfs_log_failure(ngx_http_request_t *r, ngx_http_gridfs_ctx_t *ctx,
 }
 
 
+static void
+ngx_http_gridfs_retry_handler(ngx_event_t *ev)
+{
+    ngx_connection_t       *c;
+    ngx_http_request_t     *r;
+    ngx_http_gridfs_ctx_t  *ctx;
+
+    ctx = ev->data;
+    r = ctx->request;
+    c = r->connection;
+
+    ngx_http_set_log_request(c->log, r);
+
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "gridfs: read again");
+
+    ngx_http_gridfs_pump(r, ctx);
+    ngx_http_run_posted_requests(c);
+}
+
+
+/* The read could not be started just now, because the thread pool's queue
+ * was full or every client of the connection pool was taken.  The header
+ * is out by then, so answering 503 is no longer possible, and cutting the
+ * download off for a moment's congestion would be wrong: the read is tried
+ * again shortly instead.  Only a new request is turned away, with 503.
+ */
+static void
+ngx_http_gridfs_retry(ngx_http_request_t *r, ngx_http_gridfs_ctx_t *ctx)
+{
+    if (ctx->retry.handler == NULL) {
+        ctx->retry.handler = ngx_http_gridfs_retry_handler;
+        ctx->retry.data = ctx;
+        ctx->retry.log = r->connection->log;
+    }
+
+    ngx_add_timer(&ctx->retry, NGX_HTTP_GRIDFS_RETRY);
+}
+
+
+#if (NGX_THREADS)
+
+/* In a thread of the pool.  Nothing of nginx's is touched here, no pool,
+ * no log, no chain: ctx->work talks to libmongoc and writes into ctx and
+ * into the buffer the event loop handed over.
+ */
+static void
+ngx_http_gridfs_thread_handler(void *data, ngx_log_t *log)
+{
+    ngx_http_gridfs_ctx_t  *ctx = data;
+
+#if (NGX_DEBUG)
+    if (!ctx->busy) {
+        /* reported by the completion handler, a thread does not log */
+        ctx->misused = 1;
+        return;
+    }
+#endif
+
+    ctx->work(ctx);
+}
+
+
+static void
+ngx_http_gridfs_thread_done(ngx_event_t *ev)
+{
+    ngx_connection_t       *c;
+    ngx_http_request_t     *r;
+    ngx_http_gridfs_ctx_t  *ctx;
+
+    ctx = ev->data;
+    r = ctx->request;
+    c = r->connection;
+
+    ngx_http_set_log_request(c->log, r);
+
+    if (ev->timedout) {
+        /* Not an error: a read that takes a minute is bounded by
+         * socketTimeoutMS and serverSelectionTimeoutMS, and it ends.  The
+         * timer is set again, so that a worker that is shutting down still
+         * has one and does not leave before the read is back.
+         */
+        ngx_log_error(NGX_LOG_WARN, c->log, 0,
+                      "gridfs: %s \"%V\" has been waiting for MongoDB in a "
+                      "thread for %M ms", ctx->field, &ctx->key,
+                      (ngx_msec_t) NGX_HTTP_GRIDFS_TASK_TIMER);
+        ev->timedout = 0;
+        ngx_add_timer(ev, NGX_HTTP_GRIDFS_TASK_TIMER);
+        return;
+    }
+
+    if (ev->timer_set) {
+        ngx_del_timer(ev);
+    }
+
+#if (NGX_DEBUG)
+    if (!ctx->busy || ctx->misused) {
+        ngx_log_error(NGX_LOG_ALERT, c->log, 0,
+                      "gridfs: a task of %s \"%V\" ran without being posted",
+                      ctx->field, &ctx->key);
+        ngx_debug_point();
+    }
+#endif
+
+    ctx->busy = 0;
+
+    r->main->blocked--;
+    r->aio = 0;
+
+    if (r->done || r->main->terminated) {
+        /* The request was given up while the read was out, the client
+         * hung up or the worker is shutting down.  nginx kept it alive
+         * because it was blocked, and this hands it back to be closed;
+         * nothing more is read for it.
+         */
+        c->write->handler(c->write);
+        return;
+    }
+
+    if (ctx->work == ngx_http_gridfs_lookup) {
+        ngx_http_gridfs_found(r, ctx);
+
+    } else {
+        ctx->filled = 1;
+        ngx_http_gridfs_pump(r, ctx);
+    }
+
+    ngx_http_run_posted_requests(c);
+}
+
+
+/* Hand ctx->work to the location's thread pool.  NGX_OK when it is posted,
+ * NGX_DECLINED when the pool refused it, which is a full queue, NGX_ERROR
+ * when there was not even memory for the task.
+ */
+static ngx_int_t
+ngx_http_gridfs_post(ngx_http_request_t *r, ngx_http_gridfs_ctx_t *ctx)
+{
+    ngx_thread_task_t  *task;
+
+    if (ctx->busy) {
+        ngx_log_error(NGX_LOG_ALERT, r->connection->log, 0,
+                      "gridfs: %s \"%V\" has a task out already",
+                      ctx->field, &ctx->key);
+#if (NGX_DEBUG)
+        ngx_debug_point();
+#endif
+        return NGX_ERROR;
+    }
+
+    task = ctx->task;
+
+    if (task == NULL) {
+        task = ngx_thread_task_alloc(r->pool, 0);
+        if (task == NULL) {
+            return NGX_ERROR;
+        }
+
+        task->handler = ngx_http_gridfs_thread_handler;
+        task->ctx = ctx;
+        task->event.handler = ngx_http_gridfs_thread_done;
+        task->event.data = ctx;
+        task->event.log = r->connection->log;
+
+        ctx->task = task;
+    }
+
+    /* Set before the post: the thread may run the task before
+     * ngx_thread_task_post() has returned.
+     */
+    ctx->busy = 1;
+
+    if (ngx_thread_task_post(ctx->conf->thread_pool, task) != NGX_OK) {
+        ctx->busy = 0;
+        return NGX_DECLINED;
+    }
+
+    ngx_add_timer(&task->event, NGX_HTTP_GRIDFS_TASK_TIMER);
+
+    /* The same two things nginx does for its own reads in threads: a
+     * blocked request is not freed when it is terminated, so the task
+     * never writes into memory that has gone.
+     */
+    r->main->blocked++;
+    r->aio = 1;
+
+    ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                   "gridfs: %s in a thread for \"%V\"",
+                   (ctx->work == ngx_http_gridfs_lookup) ? "lookup" : "read",
+                   &ctx->key);
+
+    return NGX_OK;
+}
+
+#endif
+
+
 /* Send the body, one buffer at a time.
  *
  * There is exactly one buffer per request, and it is filled again only
@@ -1233,6 +1626,12 @@ ngx_http_gridfs_pump(ngx_http_request_t *r, ngx_http_gridfs_ctx_t *ctx)
 
         if (ctx->filled) {
             ctx->filled = 0;
+
+            if (ctx->rc == NGX_BUSY) {
+                /* every client of the pool taken: the same read again */
+                ngx_http_gridfs_retry(r, ctx);
+                return;
+            }
 
             if (ctx->rc != NGX_OK) {
                 ngx_http_gridfs_log_failure(r, ctx, "reading");
@@ -1302,6 +1701,27 @@ ngx_http_gridfs_pump(ngx_http_request_t *r, ngx_http_gridfs_ctx_t *ctx)
 
         ctx->dst = b->start;
         ctx->want = ngx_http_gridfs_want(ctx);
+        ctx->work = ngx_http_gridfs_read;
+
+#if (NGX_THREADS)
+        if (ctx->conf->threads) {
+
+            switch (ngx_http_gridfs_post(r, ctx)) {
+
+            case NGX_OK:
+                /* ngx_http_gridfs_thread_done() comes back here */
+                return;
+
+            case NGX_DECLINED:
+                ngx_http_gridfs_retry(r, ctx);
+                return;
+
+            default:
+                ngx_http_finalize_request(r, NGX_ERROR);
+                return;
+            }
+        }
+#endif
 
         ngx_http_gridfs_read(ctx);
         ctx->filled = 1;
@@ -1333,7 +1753,17 @@ ngx_http_gridfs_write_handler(ngx_http_request_t *r)
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_gridfs_module);
 
-    if (ctx == NULL || ctx->buf == NULL) {
+    if (ctx == NULL || ctx->buf == NULL || ctx->busy || ctx->retry.timer_set) {
+        /* Nothing of this request is waiting for the client: the header
+         * is not out yet, or a read is in a thread or about to be tried
+         * again, and the buffer is not in the chain while either is.  With
+         * a level-triggered event method the event has to go, or it would
+         * come back at once.
+         */
+        if (ngx_handle_write_event(wev, 0) != NGX_OK) {
+            ngx_http_finalize_request(r, NGX_ERROR);
+        }
+
         return;
     }
 
@@ -1785,6 +2215,26 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
 
     ngx_http_set_ctx(r, ctx, ngx_http_gridfs_module);
 
+    ctx->work = ngx_http_gridfs_lookup;
+
+#if (NGX_THREADS)
+    if (glcf->threads) {
+
+        switch (ngx_http_gridfs_post(r, ctx)) {
+
+        case NGX_OK:
+            break;
+
+        case NGX_DECLINED:
+            /* nginx said why, "thread pool ... queue overflow" */
+            return NGX_HTTP_SERVICE_UNAVAILABLE;
+
+        default:
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+    }
+#endif
+
     /* From here on the request is finalized by this module, from wherever
      * the answer is ready; the reference taken here is what keeps it alive
      * until then, and returning NGX_DONE gives the content phase's back.
@@ -1800,8 +2250,10 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         r->read_event_handler = ngx_http_test_reading;
     }
 
-    ngx_http_gridfs_lookup(ctx);
-    ngx_http_gridfs_found(r, ctx);
+    if (!glcf->threads) {
+        ngx_http_gridfs_lookup(ctx);
+        ngx_http_gridfs_found(r, ctx);
+    }
 
     return NGX_DONE;
 }

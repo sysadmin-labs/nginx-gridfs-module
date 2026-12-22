@@ -4,6 +4,18 @@ Newest first.  Dates are release dates.
 
 ## Unreleased
 
+### Changed
+
+- `socketTimeoutMS` is 30 seconds where the URI does not say.  libmongoc's
+  own default is five minutes, and a read in a thread holds that thread,
+  and a reload, as long as it waits; libmongoc retries a read that timed
+  out once, so `socketTimeoutMS=500` answered 503 after 1013 ms.  A value
+  in the URI is kept as it stands.
+- `ci/build.sh` builds nginx `--with-threads`, and without when
+  `CI_NO_THREADS` is set.  The Blocking workflow expects
+  `does-not-block` with the thread pool and `blocks` with
+  `gridfs_thread_pool off` and without threads.
+
 ### Fixed
 
 - A request held as much memory as the part of the file it asked for.
@@ -52,6 +64,42 @@ Newest first.  Dates are release dates.
 
 ### Added
 
+- `gridfs_thread_pool <name>|off`, at http, server and location level:
+  the lookup of a file and every read of its chunks are made in a thread
+  of nginx's thread pool, `default` unless another is named, and the
+  worker goes on serving everything else meanwhile.  This is the default
+  in an nginx built with threads; `off` keeps the reads in the worker.
+  Behind a MongoDB that holds every reply two seconds, `/alive` in another
+  location of the same worker came back in 1 ms instead of 3955 ms, and
+  two downloads at once took 4016 and 4018 ms instead of 4016 and
+  8029 ms.  A lookup that finds the queue full is answered 503 at once; a
+  read later in a file is tried again 50 ms later.  A client that hangs
+  up while its chunk is being read leaves that read the last one, where
+  the synchronous path read one more; a reload with
+  `worker_shutdown_timeout 2s` during such a download had the old worker
+  gone after 5.3 to 5.7 s, where with `off` it served the file to its end
+  first, 9.2 s.  A connection of the URI's pool is taken per lookup or
+  read, not per request, so a slow client holds none.  An nginx built
+  without threads builds the module as before, accepts only `off` and
+  logs once per configuration read that MongoDB is asked in the worker.
+- CI: `ci/blocking.sh` also measures two slow downloads at once, a thread
+  pool with a full queue, a client that hangs up while its chunk is being
+  read, `socketTimeoutMS` against a reply held longer, and a reload during
+  a download, each with a deadline; the Blocking workflow runs it with the
+  thread pool, with `gridfs_thread_pool off`, and in an nginx built
+  without threads.  `t/threads.t` and `t/nothreads.t` check the directive
+  and the defaults on either kind of build, Build & Test builds one nginx
+  without threads, and GridFS runs its drivers on both.
+- CI: a ThreadSanitizer job in the sanitizer workflow, over `t/`,
+  `ci/gridfs.sh` and `ci/blocking.sh`.  `ci/tsan.suppress` leaves out
+  nginx's own thread pool, whose spinlock ThreadSanitizer cannot follow,
+  and the two libraries built without ThreadSanitizer, each with the
+  reason, and nothing of the module.  Taking `blocked++` out of the post,
+  so that a request can be freed while its read is in a thread, gave
+  five races in the module and two crashes.  The A/UBSan job and the Valgrind workflow run `ci/gridfs.sh`
+  and `ci/blocking.sh` too now, the latter through
+  `ci/valgrind-nginx.sh`, so the reads themselves are under the
+  sanitizers and valgrind and not only the configuration.
 - CI: `ci/blocking.sh` and the Blocking workflow measure what a slow
   MongoDB does to the rest of a worker.  `ci/slowmongo.py` sits between
   nginx and mongod and holds every reply to a `find` or `getMore` back

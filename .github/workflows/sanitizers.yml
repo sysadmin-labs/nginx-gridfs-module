@@ -71,6 +71,24 @@ jobs:
             TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" \
             prove -r t/ 2>&1 | tee sanitizer.log
 
+      # t/ never reaches a database, so what reads a file, sends it in
+      # pieces, hands reads to threads and gives them up is only run by the
+      # drivers.  Their nginx writes its reports to the same sanlog/.
+      - name: Start a MongoDB with the test files in it
+        if: always()
+        run: ci/mongodb.sh
+
+      - name: Serve the files under the sanitizers
+        if: always()
+        run: ci/gridfs.sh "$HOME/nginx/sbin/nginx"
+
+      - name: A slow MongoDB under the sanitizers
+        if: always()
+        env:
+          BLOCKING_EXPECT: does-not-block
+          BLOCKING_RUNS: '2'
+        run: ci/blocking.sh "$HOME/nginx/sbin/nginx"
+
       - name: No findings allowed
         # Also after a failed suite, and above all then: a worker that ASan
         # took down makes the suite fail, and the report that says why is
@@ -102,3 +120,78 @@ jobs:
             exit 1
           fi
           echo "the sanitizers found nothing"
+
+  tsan:
+    name: threads
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      # The reads are made in nginx's thread pool, and the one rule there is
+      # that a thread touches the context of its request and nothing else
+      # of nginx's while the event loop leaves that context alone.  This is
+      # the run that would see it broken.  ci/tsan.suppress names what is
+      # left out, nginx's own thread pool and the two libraries built
+      # without ThreadSanitizer, and why; nothing of this module is in it.
+      TSAN_OPTIONS: halt_on_error=0,second_deadlock_stack=1,suppressions=${{ github.workspace }}/ci/tsan.suppress,log_path=${{ github.workspace }}/tsanlog/tsan
+      CI_CC_OPT: '-fsanitize=thread -fno-omit-frame-pointer -g -O1'
+      CI_LD_OPT: '-fsanitize=thread'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          packages: libmongoc-dev libbson-dev
+
+      # ThreadSanitizer maps its shadow memory at fixed addresses, and the
+      # address randomisation of the runner's kernel is wider than gcc's
+      # ThreadSanitizer allows for: every program it builds, nginx's
+      # configure probes among them, stops with "unexpected memory
+      # mapping".  28 bits is what it was built for.
+      - name: Address randomisation ThreadSanitizer can live with
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Build nginx with ThreadSanitizer
+        run: |
+          . .github/versions.env
+          ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
+
+      - name: Run the test suite under ThreadSanitizer
+        run: |
+          mkdir -p tsanlog
+          TEST_NGINX_NO_SHUFFLE=1 \
+            TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
+
+      - name: Start a MongoDB with the test files in it
+        if: always()
+        run: ci/mongodb.sh
+
+      - name: Serve the files under ThreadSanitizer
+        if: always()
+        run: ci/gridfs.sh "$HOME/nginx/sbin/nginx"
+
+      - name: A slow MongoDB under ThreadSanitizer
+        if: always()
+        env:
+          BLOCKING_EXPECT: does-not-block
+          BLOCKING_RUNS: '2'
+        run: ci/blocking.sh "$HOME/nginx/sbin/nginx"
+
+      - name: No findings allowed
+        if: always()
+        run: |
+          found=0
+          for f in tsanlog/*; do
+            [ -e "$f" ] || continue
+            if grep -q "WARNING: ThreadSanitizer" "$f"; then
+              echo "== $f ==" >&2
+              cat "$f" >&2
+              found=1
+            fi
+          done
+          if [ "$found" -ne 0 ]; then
+            echo "ThreadSanitizer reported findings, see above" >&2
+            exit 1
+          fi
+          echo "ThreadSanitizer found nothing"

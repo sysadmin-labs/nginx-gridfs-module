@@ -12,6 +12,10 @@
 #     static    the module built into the binary (the default)
 #     dynamic   the module built as a loadable object
 #
+# nginx is built --with-threads, which the module uses to ask MongoDB
+# outside the event loop.  CI_NO_THREADS=1 builds it without, to check the
+# module still builds and works the way it does with gridfs_thread_pool off.
+#
 # nginx lands in $CI_WORK, ./ci-work by default, and is reused on a
 # second run.  A warning from this module's own source fails the build.
 
@@ -78,6 +82,9 @@ cd "$WORK/nginx-$NGINX"
 # the sanitizer workflow builds through this script as well, so that
 # there is one build path and not two that drift apart
 set --
+if [ -z "${CI_NO_THREADS:-}" ]; then
+	set -- "$@" --with-threads
+fi
 if [ -n "${CI_CC_OPT:-}" ]; then
 	set -- "$@" --with-cc-opt="$CI_CC_OPT"
 fi
@@ -85,9 +92,10 @@ if [ -n "${CI_LD_OPT:-}" ]; then
 	set -- "$@" --with-ld-opt="$CI_LD_OPT"
 fi
 
-echo "--- configure ($MODE) ---"
-# Nothing beyond --with-debug: the module reaches MongoDB through
-# libmongoc and the suite needs no other nginx module to ask it anything.
+echo "--- configure ($MODE${CI_NO_THREADS:+, without threads}) ---"
+# Nothing beyond --with-debug and the threads: the module reaches MongoDB
+# through libmongoc and the suite needs no other nginx module to ask it
+# anything.
 ./configure --prefix="$PREFIX" --with-debug \
 	"$how=$SRC" "$@" > "$WORK/configure-$NGINX.log" 2>&1 ||
 	{ tail -30 "$WORK/configure-$NGINX.log"; exit 1; }
