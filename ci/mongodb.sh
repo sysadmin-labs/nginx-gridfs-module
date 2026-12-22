@@ -72,8 +72,9 @@ if [ "$(uname -s)" = Linux ] && [ -z "${MONGO_FROM_PATH:-}" ]; then
 	MONGOFILES=$TOOLS/mongofiles
 	MONGOEXPORT=$TOOLS/mongoexport
 	MONGOIMPORT=$TOOLS/mongoimport
+	MONGODUMP=$TOOLS/mongodump
 else
-	for t in mongod mongofiles mongoexport mongoimport; do
+	for t in mongod mongofiles mongoexport mongoimport mongodump; do
 		command -v "$t" > /dev/null 2>&1 || {
 			if [ -n "${MONGO_FROM_PATH:-}" ]; then
 				echo "ci/mongodb.sh: MONGO_FROM_PATH is set and $t is not on PATH" >&2
@@ -92,6 +93,7 @@ else
 	MONGOFILES=$(command -v mongofiles)
 	MONGOEXPORT=$(command -v mongoexport)
 	MONGOIMPORT=$(command -v mongoimport)
+	MONGODUMP=$(command -v mongodump)
 fi
 
 [ -x "$MONGOD" ] || { echo "ci/mongodb.sh: no mongod at $MONGOD" >&2; exit 1; }
@@ -105,6 +107,10 @@ fi
 }
 [ -x "$MONGOIMPORT" ] || {
 	echo "ci/mongodb.sh: no mongoimport at $MONGOIMPORT" >&2
+	exit 1
+}
+[ -x "$MONGODUMP" ] || {
+	echo "ci/mongodb.sh: no mongodump at $MONGODUMP" >&2
 	exit 1
 }
 
@@ -173,6 +179,11 @@ done
 "$MONGOFILES" --uri "$uri" --db "$DB" --quiet \
 	put large.bin --local "$WORK/large.bin" > /dev/null
 
+# The same bytes once more, under a record that is made to lie about them
+# further down.
+"$MONGOFILES" --uri "$uri" --db "$DB" --quiet \
+	put lies.bin --local "$WORK/large.bin" > /dev/null
+
 echo "ci/mongodb.sh: database $DB holds:"
 "$MONGOFILES" --uri "$uri" --db "$DB" --quiet list | sed 's/^/ci\/mongodb.sh:   /'
 
@@ -214,9 +225,11 @@ large_id=$(oid_of large.bin)
 plain_id=$(oid_of plain.txt)
 meta_id=$(oid_of meta.txt)
 evil_id=$(oid_of evil.txt)
+lies_id=$(oid_of lies.bin)
 
 for pair in "small.txt:$small_id" "large.bin:$large_id" \
-	"plain.txt:$plain_id" "meta.txt:$meta_id" "evil.txt:$evil_id"
+	"plain.txt:$plain_id" "meta.txt:$meta_id" "evil.txt:$evil_id" \
+	"lies.bin:$lies_id"
 do
 	if [ -z "${pair#*:}" ]; then
 		echo "ci/mongodb.sh: no object id for ${pair%%:*} in fs.files" >&2
@@ -257,6 +270,10 @@ echo "ci/mongodb.sh: large.bin is $large_len bytes in chunks of $chunk_size"
 #   evil.txt   a value with a CR and an LF in it, which has to be refused
 #              rather than ending the header and starting one of its own
 #
+# and lies.bin gets a length of 1000000 for its 840000 bytes.  Its fourth
+# chunk then holds 56640 bytes where the record says 216640, and the body
+# has to stop there instead of going out with a hole in it.
+#
 # --mode=merge sets those fields and leaves the rest of each record alone.
 # The ids are the ones just read out of fs.files, so there is nothing for
 # the upsert to insert.
@@ -264,6 +281,7 @@ cat > "$WORK/types.json" <<EOF
 {"_id":{"\$oid":"$small_id"},"contentType":"text/plain"}
 {"_id":{"\$oid":"$meta_id"},"metadata":{"contentType":"text/csv"}}
 {"_id":{"\$oid":"$evil_id"},"contentType":"text/plain\r\nX-Injected: yes"}
+{"_id":{"\$oid":"$lies_id"},"length":1000000}
 EOF
 
 "$MONGOIMPORT" --uri "$uri" --db "$DB" --collection fs.files \
@@ -292,5 +310,7 @@ MONGO_URI=$uri
 MONGO_SMALL_ID=$small_id
 MONGO_LARGE_ID=$large_id
 MONGO_CHUNK_SIZE=$chunk_size
+MONGODUMP=$MONGODUMP
 MONGO_PLAIN_ID=$plain_id
+MONGO_LIES_ID=$lies_id
 EOF

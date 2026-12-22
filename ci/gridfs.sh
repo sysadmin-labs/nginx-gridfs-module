@@ -104,7 +104,7 @@ http {
 
         location /other/ {
             mongo mongodb://127.0.0.1:$MONGO_PORT/?serverSelectionTimeoutMS=2000;
-            gridfs $DB field=_id type=objectid root_collection=nothing;
+            gridfs $DB field=_id type=objectid root_collection=ngxnothing;
         }
 
         location = /alive {
@@ -305,6 +305,28 @@ else
 	note "code $code, expected 416"
 fi
 
+# lies.bin holds the bytes of large.bin under a record that claims 1000000
+# of them.  The status line and the length are out before the chunk that
+# gives the lie away is read, so all that can be done is to stop: what
+# arrived has to be a true beginning of the file, shorter than promised,
+# and the log has to say which chunk did not fit.
+echo "--- a record that claims more than its chunks hold ---"
+LIES_ID=${MONGO_LIES_ID:?no object id for lies.bin in paths.env}
+code=$(curl -s -o "$WORK/out/lies.bin" -w '%{http_code}' --max-time 30 \
+	"http://127.0.0.1:$PORT/id/$LIES_ID" 2>/dev/null || true)
+got=$(wc -c < "$WORK/out/lies.bin" | tr -d ' ')
+head -c "$got" "$MONGO_LARGE" > "$WORK/out/lies.want"
+if [ "$code" = 200 ] && [ "$got" -lt "$large_len" ] &&
+	cmp -s "$WORK/out/lies.bin" "$WORK/out/lies.want" &&
+	grep -q 'chunk 3 holds 56640 bytes, the record says 216640' \
+		"$WORK/logs/error.log"
+then
+	echo "  cut off after $got bytes, every one of them right, and logged"
+else
+	note "code $code, $got bytes, and the log says:"
+	grep 'gridfs:' "$WORK/logs/error.log" | tail -3 | sed 's/^/  /' >&2
+fi
+
 echo "--- a HEAD request ---"
 out=$(curl -s -I --max-time 20 "http://127.0.0.1:$PORT/id/$LARGE_ID" || true)
 code=$(printf '%s' "$out" | sed -n '1s/[^ ]* \([0-9]*\).*/\1/p')
@@ -340,6 +362,32 @@ if [ "$code" = 404 ]; then
 	echo "  404"
 else
 	note "code $code, expected 404"
+fi
+
+# Reading must not write.  mongoc_client_get_gridfs() made sure of the
+# GridFS indexes on every request, and on a collection that did not exist
+# it created it, indexes and all: the 404 above left ngxnothing.files and
+# ngxnothing.chunks behind in the database.  mongodump lists what is there.
+echo "--- and asking it left nothing behind in the database ---"
+if [ -n "${MONGODUMP:-}" ] && [ -x "$MONGODUMP" ]; then
+	rm -rf "$WORK/dump"
+	if "$MONGODUMP" --quiet --uri "$MONGO_URI" --db "$DB" \
+		--out "$WORK/dump" > "$WORK/out/dump.log" 2>&1
+	then
+		left=$(find "$WORK/dump" -name 'ngxnothing.*' |
+			sed -e 's,.*/,,' -e 's/\.metadata\.json$//' -e 's/\.bson$//' |
+			sort -u | tr '\n' ' ')
+		if [ -z "$left" ]; then
+			echo "  no ngxnothing collection in $DB"
+		else
+			note "the read created $left"
+		fi
+	else
+		note "mongodump failed"
+		sed 's/^/  /' "$WORK/out/dump.log" >&2
+	fi
+else
+	note "no mongodump in paths.env, run ci/mongodb.sh again"
 fi
 
 echo "--- the host:port form of the mongo directive ---"

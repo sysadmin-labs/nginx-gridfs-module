@@ -265,6 +265,15 @@ if [ "${out%% *}" = 200 ] && cmp -s "$WORK/out/count.bin" "$MONGO_SMALL"; then
 	echo "  $(ms "${out#* }") ms, $n commands, $held of them held:"
 	sed 's/^ask /    /' "$WORK/out/asks.txt"
 	row "slow download alone ($n commands, $held held)" "$(ms "${out#* }")"
+	# One record, one chunk: the file is looked up and its only chunk is
+	# read, and nothing else is asked.  mongoc_client_get_gridfs() used to
+	# send a listIndexes for each of the two collections first, on every
+	# request, which on a distant MongoDB is two round trips before the
+	# first byte.
+	want=$(printf 'ask find fs.files\nask find fs.chunks')
+	if [ "$(cat "$WORK/out/asks.txt")" != "$want" ]; then
+		note "expected exactly a find on fs.files and one on fs.chunks"
+	fi
 else
 	note "the slow download answered \"$out\""
 fi

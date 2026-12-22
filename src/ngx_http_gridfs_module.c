@@ -68,10 +68,20 @@
 #define NGX_HTTP_GRIDFS_TYPE_STRING       1
 #define NGX_HTTP_GRIDFS_TYPE_INT          2
 
-/* What a chunk read is given at most in one go, when the file does not say
- * what its chunk size is.  GridFS uses 255 KiB by default.
+/* The chunk size of a file whose record does not say.  GridFS uses 255 KiB
+ * by default.
  */
 #define NGX_HTTP_GRIDFS_CHUNK_SIZE        261120
+
+/* A chunk is one BSON document, and a document is at most 16 MiB, so a
+ * record that claims more than that cannot be read as it says.
+ */
+#define NGX_HTTP_GRIDFS_CHUNK_MAX         (16 * 1024 * 1024)
+
+/* Files written with small chunks are read several chunks at a time, so a
+ * read is at least this big unless the range is smaller.
+ */
+#define NGX_HTTP_GRIDFS_READ_MIN          262144
 
 
 typedef struct {
@@ -92,8 +102,43 @@ typedef struct {
     ngx_uint_t             type;
 
     ngx_str_t              uri;         /* built from everything above */
+    char                  *files;       /* "<root_collection>.files" */
+    char                  *chunks;      /* "<root_collection>.chunks" */
     mongoc_client_pool_t  *pool;        /* per worker, see init_worker */
 } ngx_http_gridfs_loc_conf_t;
+
+
+/* What one request needs between asking for a file and the last byte of it.
+ *
+ * ngx_http_gridfs_lookup() and ngx_http_gridfs_read() work on this and on
+ * nothing else of nginx's: they take a client from the pool, ask MongoDB,
+ * write what they found or what went wrong in here, and give the client
+ * back.  Everything that touches the request, its pool or the log is done
+ * by the caller, before and after.
+ */
+typedef struct {
+    ngx_http_gridfs_loc_conf_t  *conf;
+
+    bson_t                       filter;     /* which file, by the key */
+    bson_t                      *file;       /* its record in <root>.files */
+    bson_value_t                 file_id;    /* the _id of that record */
+
+    int64_t                      length;     /* of the file */
+    int64_t                      chunk_size; /* of the file */
+
+    int64_t                      offset;     /* the next byte to read */
+    size_t                       want;       /* how many to read */
+    size_t                       got;        /* how many were read */
+    u_char                      *dst;        /* where to put them */
+
+    ngx_int_t                    rc;         /* NGX_OK, NGX_DECLINED: no such
+                                                file, NGX_BUSY: no client
+                                                left, NGX_ERROR: see err */
+    char                         err[256];
+
+    unsigned                     filter_set:1;
+    unsigned                     id_set:1;
+} ngx_http_gridfs_ctx_t;
 
 
 typedef struct {
@@ -224,6 +269,20 @@ ngx_http_gridfs_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_str_value(conf->root_collection, prev->root_collection,
                              "fs");
+
+    /* The two collection names, once, as the C strings libmongoc wants. */
+    conf->files = ngx_pnalloc(cf->pool, conf->root_collection.len
+                                        + sizeof(".files"));
+    conf->chunks = ngx_pnalloc(cf->pool, conf->root_collection.len
+                                         + sizeof(".chunks"));
+    if (conf->files == NULL || conf->chunks == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    *ngx_sprintf((u_char *) conf->files, "%V.files", &conf->root_collection)
+        = '\0';
+    *ngx_sprintf((u_char *) conf->chunks, "%V.chunks", &conf->root_collection)
+        = '\0';
     ngx_conf_merge_uint_value(conf->field, prev->field,
                               NGX_HTTP_GRIDFS_FIELD_ID);
     ngx_conf_merge_uint_value(conf->type, prev->type,
@@ -843,30 +902,269 @@ ngx_http_gridfs_md5_ok(const char *md5)
 }
 
 
+/* Look the file up in <root>.files.  Nothing but libmongoc and this
+ * request's context is touched here; see ngx_http_gridfs_ctx_t.
+ *
+ * The collection is read directly and not through mongoc_gridfs_t.
+ * mongoc_client_get_gridfs() makes sure both collections carry the indexes
+ * GridFS wants, and it does that on every call: two listIndexes per
+ * request, two more round trips to MongoDB before the first byte, and on a
+ * collection that does not exist it went on to create it, indexes and all,
+ * so a GET on a misspelt root_collection wrote to the database.  Indexes
+ * are the business of whoever writes the files.
+ */
+static void
+ngx_http_gridfs_lookup(ngx_http_gridfs_ctx_t *ctx)
+{
+    mongoc_client_t      *client;
+    mongoc_collection_t  *coll;
+    mongoc_cursor_t      *cursor;
+    const bson_t         *doc;
+    bson_error_t          error;
+    bson_t                opts;
+
+    client = mongoc_client_pool_try_pop(ctx->conf->pool);
+    if (client == NULL) {
+        ctx->rc = NGX_BUSY;
+        return;
+    }
+
+    coll = mongoc_client_get_collection(client, (char *) ctx->conf->db.data,
+                                        ctx->conf->files);
+
+    bson_init(&opts);
+    BSON_APPEND_INT64(&opts, "limit", 1);
+    BSON_APPEND_BOOL(&opts, "singleBatch", true);
+
+    cursor = mongoc_collection_find_with_opts(coll, &ctx->filter, &opts, NULL);
+
+    if (mongoc_cursor_next(cursor, &doc)) {
+        ctx->file = bson_copy(doc);
+        ctx->rc = NGX_OK;
+
+    } else if (mongoc_cursor_error(cursor, &error)) {
+        bson_strncpy(ctx->err, error.message, sizeof(ctx->err));
+        ctx->rc = NGX_ERROR;
+
+    } else {
+        ctx->rc = NGX_DECLINED;
+    }
+
+    mongoc_cursor_destroy(cursor);
+    mongoc_collection_destroy(coll);
+    bson_destroy(&opts);
+
+    mongoc_client_pool_push(ctx->conf->pool, client);
+}
+
+
+/* Read ctx->want bytes from ctx->offset on into ctx->dst, out of
+ * <root>.chunks, and set ctx->got.  Like ngx_http_gridfs_lookup(), this
+ * touches nothing of nginx's.
+ *
+ * The chunks a read needs are asked for by number, all in one find with
+ * singleBatch, so the server keeps no cursor open between two reads and
+ * nothing has to be killed when a client goes away in the middle.  A range
+ * that starts inside a chunk simply begins in the middle of the first one.
+ *
+ * Every chunk is checked against the record: the numbers have to follow
+ * each other, and each chunk has to hold exactly chunkSize bytes, the last
+ * one what is left of the length.  Anything else would put bytes in the
+ * wrong place of the body, so it is an error and not a short read.
+ */
+static void
+ngx_http_gridfs_read(ngx_http_gridfs_ctx_t *ctx)
+{
+    mongoc_client_t      *client;
+    mongoc_collection_t  *coll;
+    mongoc_cursor_t      *cursor;
+    const bson_t         *doc;
+    const uint8_t        *data;
+    bson_error_t          error;
+    bson_iter_t           iter;
+    bson_subtype_t        subtype;
+    bson_t                filter, opts, child;
+    uint32_t              len;
+    int64_t               first, last, expect, n, pos, end, base, size, take;
+
+    ctx->got = 0;
+
+    first = ctx->offset / ctx->chunk_size;
+    last = (ctx->offset + (int64_t) ctx->want - 1) / ctx->chunk_size;
+
+    client = mongoc_client_pool_try_pop(ctx->conf->pool);
+    if (client == NULL) {
+        ctx->rc = NGX_BUSY;
+        return;
+    }
+
+    coll = mongoc_client_get_collection(client, (char *) ctx->conf->db.data,
+                                        ctx->conf->chunks);
+
+    bson_init(&filter);
+    BSON_APPEND_VALUE(&filter, "files_id", &ctx->file_id);
+    BSON_APPEND_DOCUMENT_BEGIN(&filter, "n", &child);
+    BSON_APPEND_INT64(&child, "$gte", first);
+    BSON_APPEND_INT64(&child, "$lte", last);
+    bson_append_document_end(&filter, &child);
+
+    bson_init(&opts);
+    BSON_APPEND_DOCUMENT_BEGIN(&opts, "sort", &child);
+    BSON_APPEND_INT32(&child, "n", 1);
+    bson_append_document_end(&opts, &child);
+    BSON_APPEND_DOCUMENT_BEGIN(&opts, "projection", &child);
+    BSON_APPEND_INT32(&child, "_id", 0);
+    BSON_APPEND_INT32(&child, "n", 1);
+    BSON_APPEND_INT32(&child, "data", 1);
+    bson_append_document_end(&opts, &child);
+    BSON_APPEND_INT64(&opts, "limit", last - first + 1);
+    BSON_APPEND_BOOL(&opts, "singleBatch", true);
+
+    cursor = mongoc_collection_find_with_opts(coll, &filter, &opts, NULL);
+
+    pos = ctx->offset;
+    end = ctx->offset + (int64_t) ctx->want;
+    expect = first;
+    ctx->rc = NGX_OK;
+
+    while (pos < end && mongoc_cursor_next(cursor, &doc)) {
+
+        if (!bson_iter_init_find(&iter, doc, "n")
+            || !BSON_ITER_HOLDS_NUMBER(&iter))
+        {
+            bson_snprintf(ctx->err, sizeof(ctx->err),
+                          "a chunk after %" PRId64 " has no number",
+                          expect - 1);
+            ctx->rc = NGX_ERROR;
+            break;
+        }
+
+        n = bson_iter_as_int64(&iter);
+
+        if (n != expect) {
+            bson_snprintf(ctx->err, sizeof(ctx->err),
+                          "chunk %" PRId64 " is missing", expect);
+            ctx->rc = NGX_ERROR;
+            break;
+        }
+
+        if (!bson_iter_init_find(&iter, doc, "data")
+            || !BSON_ITER_HOLDS_BINARY(&iter))
+        {
+            bson_snprintf(ctx->err, sizeof(ctx->err),
+                          "chunk %" PRId64 " holds no data", n);
+            ctx->rc = NGX_ERROR;
+            break;
+        }
+
+        bson_iter_binary(&iter, &subtype, &len, &data);
+
+        base = n * ctx->chunk_size;
+        size = ctx->length - base;
+        if (size > ctx->chunk_size) {
+            size = ctx->chunk_size;
+        }
+
+        if ((int64_t) len != size) {
+            bson_snprintf(ctx->err, sizeof(ctx->err),
+                          "chunk %" PRId64 " holds %u bytes, the record "
+                          "says %" PRId64, n, len, size);
+            ctx->rc = NGX_ERROR;
+            break;
+        }
+
+        take = ((end < base + size) ? end : base + size) - pos;
+
+        memcpy(ctx->dst + (pos - ctx->offset), data + (pos - base),
+               (size_t) take);
+
+        pos += take;
+        expect++;
+    }
+
+    if (ctx->rc == NGX_OK) {
+        if (mongoc_cursor_error(cursor, &error)) {
+            bson_strncpy(ctx->err, error.message, sizeof(ctx->err));
+            ctx->rc = NGX_ERROR;
+
+        } else if (pos < end) {
+            bson_snprintf(ctx->err, sizeof(ctx->err),
+                          "chunk %" PRId64 " is missing", expect);
+            ctx->rc = NGX_ERROR;
+        }
+    }
+
+    ctx->got = (size_t) (pos - ctx->offset);
+
+    mongoc_cursor_destroy(cursor);
+    mongoc_collection_destroy(coll);
+    bson_destroy(&opts);
+    bson_destroy(&filter);
+
+    mongoc_client_pool_push(ctx->conf->pool, client);
+}
+
+
+static void
+ngx_http_gridfs_cleanup(void *data)
+{
+    ngx_http_gridfs_ctx_t  *ctx = data;
+
+    if (ctx->filter_set) {
+        bson_destroy(&ctx->filter);
+    }
+
+    if (ctx->file != NULL) {
+        bson_destroy(ctx->file);
+    }
+
+    if (ctx->id_set) {
+        bson_value_destroy(&ctx->file_id);
+    }
+}
+
+
+/* How much one read asks for, from ctx->offset on: a whole chunk, or as
+ * many small ones as make up NGX_HTTP_GRIDFS_READ_MIN, and never past the
+ * end of the range.  After the first read every read starts on a chunk
+ * boundary.
+ */
+static size_t
+ngx_http_gridfs_want(ngx_http_gridfs_ctx_t *ctx, int64_t end)
+{
+    int64_t  per, stop;
+
+    per = NGX_HTTP_GRIDFS_READ_MIN / ctx->chunk_size;
+    if (per < 1) {
+        per = 1;
+    }
+
+    stop = (ctx->offset / ctx->chunk_size + per) * ctx->chunk_size;
+    if (stop > end + 1) {
+        stop = end + 1;
+    }
+
+    return (size_t) (stop - ctx->offset);
+}
+
+
 static ngx_int_t
 ngx_http_gridfs_handler(ngx_http_request_t *r)
 {
     ngx_http_gridfs_loc_conf_t  *glcf;
+    ngx_http_gridfs_ctx_t       *ctx;
     ngx_http_core_loc_conf_t    *clcf;
-    mongoc_client_t             *client;
-    mongoc_gridfs_t             *gfs;
-    mongoc_gridfs_file_t        *file;
-    mongoc_iovec_t               iov;
-    bson_t                       filter;
+    ngx_pool_cleanup_t          *cln;
     bson_oid_t                   oid;
-    bson_error_t                 error;
-    bson_iter_t                  iter;
-    const bson_t                *meta;
+    bson_iter_t                  iter, child;
     ngx_str_t                    key;
     ngx_chain_t                  out;
     ngx_buf_t                   *b;
     ngx_int_t                    rc, n;
     const char                  *field, *content_type, *md5;
-    int64_t                      length, start, end, remaining, upload_date;
-    int32_t                      chunk_size;
-    size_t                       content_type_len;
+    int64_t                      length, start, end, upload_date;
+    size_t                       content_type_len, size;
     uint32_t                     utf8_len;
-    ssize_t                      got;
     u_char                      *dst, *src;
 
     glcf = ngx_http_get_module_loc_conf(r, ngx_http_gridfs_module);
@@ -926,7 +1224,23 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
     field = (glcf->field == NGX_HTTP_GRIDFS_FIELD_FILENAME)
             ? "filename" : "_id";
 
-    bson_init(&filter);
+    ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_gridfs_ctx_t));
+    if (ctx == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    cln = ngx_pool_cleanup_add(r->pool, 0);
+    if (cln == NULL) {
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
+    cln->handler = ngx_http_gridfs_cleanup;
+    cln->data = ctx;
+
+    ctx->conf = glcf;
+
+    bson_init(&ctx->filter);
+    ctx->filter_set = 1;
 
     switch (glcf->type) {
 
@@ -938,12 +1252,11 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
              */
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "gridfs: \"%V\" is not an object id", &key);
-            bson_destroy(&filter);
             return NGX_HTTP_NOT_FOUND;
         }
 
         bson_oid_init_from_string(&oid, (char *) key.data);
-        BSON_APPEND_OID(&filter, field, &oid);
+        BSON_APPEND_OID(&ctx->filter, field, &oid);
         break;
 
     case NGX_HTTP_GRIDFS_TYPE_INT:
@@ -951,14 +1264,13 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         if (n == NGX_ERROR) {
             ngx_log_debug1(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                            "gridfs: \"%V\" is not a number", &key);
-            bson_destroy(&filter);
             return NGX_HTTP_NOT_FOUND;
         }
 
         /* int64, which also matches a value stored as int32: MongoDB
          * compares numbers across those two types.
          */
-        BSON_APPEND_INT64(&filter, field, (int64_t) n);
+        BSON_APPEND_INT64(&ctx->filter, field, (int64_t) n);
         break;
 
     default: /* NGX_HTTP_GRIDFS_TYPE_STRING */
@@ -966,66 +1278,93 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
          * then asks strlen: the other two branches here work from key.len,
          * and all three have to mean the same key.
          */
-        bson_append_utf8(&filter, field, (int) ngx_strlen(field),
+        bson_append_utf8(&ctx->filter, field, (int) ngx_strlen(field),
                          (char *) key.data, (int) key.len);
         break;
     }
 
-    client = mongoc_client_pool_pop(glcf->pool);
+    ngx_http_gridfs_lookup(ctx);
 
-    /* libmongoc fills this in when a call fails and leaves it alone when a
-     * call succeeds -- and mongoc_gridfs_find_one_with_opts() also leaves
-     * it alone when the query worked and matched nothing, which is the case
-     * this code tells apart from a failure by looking at error.message.  An
-     * uninitialised bson_error_t therefore decided between 404 and 503 by
-     * whatever was on the stack, and put that same stack into the log.
-     */
-    ngx_memzero(&error, sizeof(bson_error_t));
+    switch (ctx->rc) {
 
-    gfs = mongoc_client_get_gridfs(client, (char *) glcf->db.data,
-                                   (char *) glcf->root_collection.data,
-                                   &error);
-    if (gfs == NULL) {
+    case NGX_OK:
+        break;
+
+    case NGX_DECLINED:
+        ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "gridfs: no file with %s \"%V\"", field, &key);
+        return NGX_HTTP_NOT_FOUND;
+
+    case NGX_BUSY:
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "gridfs: cannot reach \"%V\" in \"%V\": %s",
-                      &glcf->root_collection, &glcf->db, error.message);
-        bson_destroy(&filter);
-        mongoc_client_pool_push(glcf->pool, client);
+                      "gridfs: every connection to \"%V\" is in use, "
+                      "maxPoolSize is reached", &glcf->name);
+        return NGX_HTTP_SERVICE_UNAVAILABLE;
+
+    default:
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "gridfs: looking for %s \"%V\" failed: %s",
+                      field, &key, ctx->err);
         return NGX_HTTP_SERVICE_UNAVAILABLE;
     }
 
-    ngx_memzero(&error, sizeof(bson_error_t));
-
-    file = mongoc_gridfs_find_one_with_opts(gfs, &filter, NULL, &error);
-
-    bson_destroy(&filter);
-
-    if (file == NULL) {
-        /* An empty message means the query worked and matched nothing. */
-        if (error.message[0] != '\0') {
-            ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                          "gridfs: looking for %s \"%V\" failed: %s",
-                          field, &key, error.message);
-            rc = NGX_HTTP_SERVICE_UNAVAILABLE;
-
-        } else {
-            ngx_log_debug2(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
-                           "gridfs: no file with %s \"%V\"", field, &key);
-            rc = NGX_HTTP_NOT_FOUND;
-        }
-
-        mongoc_gridfs_destroy(gfs);
-        mongoc_client_pool_push(glcf->pool, client);
-        return rc;
+    /* The record, read the way the GridFS specification writes it.  The
+     * length is an int64 there, and was an int32 or a double in what some
+     * older drivers wrote; any of those is taken.
+     */
+    if (!bson_iter_init_find(&iter, ctx->file, "_id")) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "gridfs: the record of %s \"%V\" has no _id",
+                      field, &key);
+        return NGX_HTTP_SERVICE_UNAVAILABLE;
     }
 
-    length = mongoc_gridfs_file_get_length(file);
-    chunk_size = mongoc_gridfs_file_get_chunk_size(file);
-    md5 = mongoc_gridfs_file_get_md5(file);
-    upload_date = mongoc_gridfs_file_get_upload_date(file);
+    bson_value_copy(bson_iter_value(&iter), &ctx->file_id);
+    ctx->id_set = 1;
 
-    content_type = mongoc_gridfs_file_get_content_type(file);
-    content_type_len = (content_type != NULL) ? ngx_strlen(content_type) : 0;
+    if (!bson_iter_init_find(&iter, ctx->file, "length")
+        || !BSON_ITER_HOLDS_NUMBER(&iter)
+        || bson_iter_as_int64(&iter) < 0)
+    {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "gridfs: the record of %s \"%V\" has no length",
+                      field, &key);
+        return NGX_HTTP_SERVICE_UNAVAILABLE;
+    }
+
+    length = bson_iter_as_int64(&iter);
+    ctx->length = length;
+
+    ctx->chunk_size = NGX_HTTP_GRIDFS_CHUNK_SIZE;
+
+    if (bson_iter_init_find(&iter, ctx->file, "chunkSize")
+        && BSON_ITER_HOLDS_NUMBER(&iter)
+        && bson_iter_as_int64(&iter) > 0)
+    {
+        ctx->chunk_size = bson_iter_as_int64(&iter);
+    }
+
+    if (ctx->chunk_size > NGX_HTTP_GRIDFS_CHUNK_MAX) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "gridfs: the record of %s \"%V\" says its chunks "
+                      "are %L bytes, more than a document can hold",
+                      field, &key, ctx->chunk_size);
+        return NGX_HTTP_SERVICE_UNAVAILABLE;
+    }
+
+    upload_date = 0;
+    if (bson_iter_init_find(&iter, ctx->file, "uploadDate")
+        && BSON_ITER_HOLDS_DATE_TIME(&iter))
+    {
+        upload_date = bson_iter_date_time(&iter);
+    }
+
+    md5 = NULL;
+    if (bson_iter_init_find(&iter, ctx->file, "md5")
+        && BSON_ITER_HOLDS_UTF8(&iter))
+    {
+        md5 = bson_iter_utf8(&iter, NULL);
+    }
 
     /* The top-level "contentType" field went out of the GridFS
      * specification in 2019, along with md5 and aliases, and what a driver
@@ -1034,20 +1373,23 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
      * field first: a file written by the drivers this module was serving a
      * decade ago has it there and nowhere else.
      */
-    if (content_type_len == 0) {
-        meta = mongoc_gridfs_file_get_metadata(file);
+    content_type = NULL;
+    content_type_len = 0;
 
-        if (meta != NULL
-            && bson_iter_init_find(&iter, meta, "contentType")
-            && BSON_ITER_HOLDS_UTF8(&iter))
-        {
-            content_type = bson_iter_utf8(&iter, &utf8_len);
-            content_type_len = utf8_len;
-        }
+    if (bson_iter_init_find(&iter, ctx->file, "contentType")
+        && BSON_ITER_HOLDS_UTF8(&iter))
+    {
+        content_type = bson_iter_utf8(&iter, &utf8_len);
+        content_type_len = utf8_len;
     }
 
-    if (chunk_size <= 0) {
-        chunk_size = NGX_HTTP_GRIDFS_CHUNK_SIZE;
+    if (content_type_len == 0
+        && bson_iter_init(&iter, ctx->file)
+        && bson_iter_find_descendant(&iter, "metadata.contentType", &child)
+        && BSON_ITER_HOLDS_UTF8(&child))
+    {
+        content_type = bson_iter_utf8(&child, &utf8_len);
+        content_type_len = utf8_len;
     }
 
     start = 0;
@@ -1061,8 +1403,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         r->headers_out.content_range = ngx_list_push(&r->headers_out.headers);
 
         if (r->headers_out.content_range == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         r->headers_out.content_range->hash = 1;
@@ -1071,8 +1412,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         r->headers_out.content_range->value.data =
             ngx_pnalloc(r->pool, sizeof("bytes */") - 1 + NGX_OFF_T_LEN);
         if (r->headers_out.content_range->value.data == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         r->headers_out.content_range->value.len =
@@ -1082,11 +1422,10 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
 
         rc = ngx_http_send_header(r);
         if (rc == NGX_ERROR || rc > NGX_OK) {
-            goto done;
+            return rc;
         }
 
-        rc = ngx_http_send_special(r, NGX_HTTP_LAST);
-        goto done;
+        return ngx_http_send_special(r, NGX_HTTP_LAST);
     }
 
     if (rc == NGX_OK) {
@@ -1095,8 +1434,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
 
         r->headers_out.content_range = ngx_list_push(&r->headers_out.headers);
         if (r->headers_out.content_range == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         r->headers_out.content_range->hash = 1;
@@ -1106,8 +1444,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
             ngx_pnalloc(r->pool,
                         sizeof("bytes -/") - 1 + 3 * NGX_OFF_T_LEN);
         if (r->headers_out.content_range->value.data == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         r->headers_out.content_range->value.len =
@@ -1123,12 +1460,23 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         end = (length > 0) ? length - 1 : -1;
     }
 
+    /* Copied out of the record into the request: a header value has to
+     * outlive everything that might still look at it, an access log
+     * included.
+     */
     if (content_type_len != 0
         && ngx_http_gridfs_header_value_ok(content_type, content_type_len)
            == NGX_OK)
     {
+        r->headers_out.content_type.data = ngx_pnalloc(r->pool,
+                                                       content_type_len);
+        if (r->headers_out.content_type.data == NULL) {
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        }
+
+        ngx_memcpy(r->headers_out.content_type.data, content_type,
+                   content_type_len);
         r->headers_out.content_type.len = content_type_len;
-        r->headers_out.content_type.data = (u_char *) content_type;
         r->headers_out.content_type_lowcase = NULL;
 
     } else {
@@ -1156,8 +1504,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
     if (md5 != NULL && ngx_http_gridfs_md5_ok(md5) == NGX_OK) {
         r->headers_out.etag = ngx_list_push(&r->headers_out.headers);
         if (r->headers_out.etag == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         r->headers_out.etag->hash = 1;
@@ -1167,8 +1514,7 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         r->headers_out.etag->value.data = ngx_pnalloc(r->pool,
                                               r->headers_out.etag->value.len);
         if (r->headers_out.etag->value.data == NULL) {
-            rc = NGX_HTTP_INTERNAL_SERVER_ERROR;
-            goto done;
+            return NGX_HTTP_INTERNAL_SERVER_ERROR;
         }
 
         ngx_sprintf(r->headers_out.etag->value.data, "\"%s\"", md5);
@@ -1177,76 +1523,58 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
     rc = ngx_http_send_header(r);
 
     if (rc == NGX_ERROR || rc > NGX_OK || r->header_only) {
-        goto done;
+        return rc;
     }
 
     if (length == 0 || end < start) {
-        rc = ngx_http_send_special(r, NGX_HTTP_LAST);
-        goto done;
+        return ngx_http_send_special(r, NGX_HTTP_LAST);
     }
 
-    if (start != 0
-        && mongoc_gridfs_file_seek(file, start, SEEK_SET) != 0)
-    {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "gridfs: cannot seek to %O in %s \"%V\"",
-                      (off_t) start, field, &key);
-        rc = NGX_ERROR;
-        goto done;
-    }
+    ctx->offset = start;
 
-    remaining = end - start + 1;
-
-    /* One buffer per chunk, sent as soon as it is read, so that a client
+    /* One buffer per read, sent as soon as it is filled, so that a client
      * starts receiving before the whole file has been fetched.  A request
      * still holds as much pool memory as the part of the file it asks for:
      * the buffers cannot be reused, because the filter chain below may
      * still be holding one that the client has not taken yet.  GridFS is
      * for files that fit.
      */
-    while (remaining > 0) {
+    while (ctx->offset <= end) {
 
-        n = (remaining < (int64_t) chunk_size) ? (ngx_int_t) remaining
-                                              : (ngx_int_t) chunk_size;
+        size = ngx_http_gridfs_want(ctx, end);
 
-        b = ngx_create_temp_buf(r->pool, n);
+        b = ngx_create_temp_buf(r->pool, size);
         if (b == NULL) {
-            rc = NGX_ERROR;
-            goto done;
+            return NGX_ERROR;
         }
 
-        iov.iov_base = b->last;
-        iov.iov_len = (size_t) n;
+        ctx->want = size;
+        ctx->dst = b->pos;
 
-        /* min_bytes is the whole buffer: a short read here would leave a
-         * hole in the middle of the body.
-         */
-        got = mongoc_gridfs_file_readv(file, &iov, 1, (size_t) n, 0);
+        ngx_http_gridfs_read(ctx);
 
-        if (got <= 0) {
-            if (mongoc_gridfs_file_error(file, &error)) {
+        if (ctx->rc != NGX_OK) {
+            if (ctx->rc == NGX_BUSY) {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "gridfs: reading %s \"%V\" failed: %s",
-                              field, &key, error.message);
+                              "gridfs: every connection to \"%V\" is in use, "
+                              "maxPoolSize is reached", &glcf->name);
             } else {
                 ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                              "gridfs: %s \"%V\" ended after %O of %O bytes",
-                              field, &key, (off_t) (end - start + 1 - remaining),
-                              (off_t) (end - start + 1));
+                              "gridfs: reading %s \"%V\" at %O failed: %s",
+                              field, &key, (off_t) ctx->offset, ctx->err);
             }
 
-            rc = NGX_ERROR;
-            goto done;
+            return NGX_ERROR;
         }
 
-        b->last += got;
+        b->last += ctx->got;
         b->memory = 1;
-        remaining -= got;
+        ctx->offset += ctx->got;
 
-        b->last_buf = (remaining == 0) ? 1 : 0;
+        b->last_buf = (ctx->offset > end) ? 1 : 0;
         b->last_in_chain = b->last_buf;
 
-        /* Every chunk is flushed, not just the last one: the next one is a
+        /* Every read is flushed, not just the last one: the next one is a
          * round trip to the database away, so there is nothing to be gained
          * by holding this one back.
          */
@@ -1258,17 +1586,9 @@ ngx_http_gridfs_handler(ngx_http_request_t *r)
         rc = ngx_http_output_filter(r, &out);
 
         if (rc == NGX_ERROR || rc > NGX_OK) {
-            goto done;
+            return rc;
         }
     }
-
-    rc = NGX_OK;
-
-done:
-
-    mongoc_gridfs_file_destroy(file);
-    mongoc_gridfs_destroy(gfs);
-    mongoc_client_pool_push(glcf->pool, client);
 
     return rc;
 }

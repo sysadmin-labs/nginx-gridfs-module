@@ -107,6 +107,15 @@ A key that cannot name a file -- something that is not an object id where
 `type=objectid` is set, or not a number where `type=int` is -- answers 404
 without asking MongoDB anything.
 
+The module only reads.  A file costs one `find` on `<root>.files` and one
+`find` on `<root>.chunks` per read of up to 255 KiB, and nothing else is
+asked; in particular the GridFS indexes are not checked or created, that
+is the business of whoever writes the files (`mongofiles` and the drivers
+create them).  Every chunk is checked against the record: a chunk that is
+missing or holds a different number of bytes than the record says ends
+the response there, with the chunk named in the error log, rather than
+sending a body with a hole in it.
+
 ## What it does not do
 
 Writing.  This serves files; `mongofiles`, a driver, or anything else puts

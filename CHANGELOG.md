@@ -6,6 +6,23 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- Every request sent two `listIndexes` to MongoDB before it looked for the
+  file: `mongoc_client_get_gridfs()` makes sure of the GridFS indexes on
+  each call, and on a collection that does not exist it creates it, so a
+  GET to a location with a misspelt `root_collection` left two new
+  collections with their indexes in the database.  The module reads
+  `<root>.files` and `<root>.chunks` itself now, and a one-chunk file
+  costs exactly two commands, a `find` on each; `ci/blocking.sh` counts
+  them and `ci/gridfs.sh` checks with `mongodump` that the 404 for an
+  empty root collection created nothing.
+- A record whose `length` is larger than its chunks hold held the worker
+  inside libmongoc: with `length` set to 1000000 for 840000 bytes, the
+  worker was still waiting in `mongoc_gridfs_file_readv()` seven minutes
+  later, serving nothing else, when it was killed.  Every chunk is now
+  checked against the record as it is read, its number and its size, and
+  the response stops at the first one that does not fit, with the chunk
+  named in the error log.  `ci/gridfs.sh` asks for such a record and
+  checks that what arrives is a true beginning of the file.
 - CI: the "file of many chunks" in `ci/gridfs.sh` was a file of one.
   `large.bin` from `ci/mongodb.sh` was 120000 bytes and GridFS chunks are
   261120, so reading across a chunk boundary and a range that starts in a
