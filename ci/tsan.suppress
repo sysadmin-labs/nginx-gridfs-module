@@ -53,6 +53,9 @@ race:ngx_worker_process_exit
 # the pool comes out as races that are not.  This ignores what the two
 # libraries do through the intercepted functions; every access the
 # module makes itself, its copy of a chunk into the buffer among them, is
-# still checked.
+# still checked.  The names are those of the 1.x driver, which Rocky
+# Linux ships, and of the 2.x driver, which Ubuntu ships.
 called_from_lib:libmongoc-1.0.so.0
 called_from_lib:libbson-1.0.so.0
+called_from_lib:libmongoc2.so.2
+called_from_lib:libbson2.so.2
