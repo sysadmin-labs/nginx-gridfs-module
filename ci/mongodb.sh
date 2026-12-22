@@ -130,15 +130,20 @@ echo "ci/mongodb.sh: mongod is up on port $PORT"
 # that reading across chunk boundaries is part of what the tests ask.  The
 # contents are generated rather than random: a comparison has to be able to
 # say which byte went wrong.
+#
+# large.bin is 840000 bytes, three whole chunks of mongofiles' 261120 and
+# a short fourth one.  It used to be 120000, which is less than one chunk:
+# the "file of many chunks" in ci/gridfs.sh was a file of exactly one, and
+# neither reading across a chunk boundary nor a range starting in a later
+# chunk was ever asked.  The size is checked against the record further
+# down, so a tool with a different default chunk size cannot quietly turn
+# it back into a one-chunk file.
 
 seq 1 100 > "$WORK/small.txt"
-i=0
-: > "$WORK/large.bin"
-while [ "$i" -lt 2000 ]; do
-	printf '%07d-the quick brown fox jumps over the lazy dog-%07d\n' \
-		"$i" "$i" >> "$WORK/large.bin"
-	i=$((i + 1))
-done
+awk 'BEGIN {
+	for (i = 0; i < 14000; i++)
+		printf "%07d-the quick brown fox jumps over the lazy dog-%07d\n", i, i
+}' > "$WORK/large.bin"
 
 # The database is named with --db and not in the path of the URI.
 # mongofiles with a URI that carries a database wrote its files somewhere
@@ -222,6 +227,24 @@ done
 
 echo "ci/mongodb.sh: small.txt is $small_id, large.bin is $large_id"
 
+# The chunk size is read out of the record too, for the ranges that are
+# meant to start and end on either side of a chunk boundary.
+chunk_size=$(printf '%s\n' "$files_json" |
+	grep -F '"filename":"large.bin"' |
+	sed -n 's/.*"chunkSize":\([0-9]*\).*/\1/p' | head -1)
+large_len=$(wc -c < "$WORK/large.bin" | tr -d ' ')
+
+if [ -z "$chunk_size" ] || [ "$chunk_size" -le 0 ]; then
+	echo "ci/mongodb.sh: no chunkSize for large.bin in fs.files" >&2
+	exit 1
+fi
+if [ "$large_len" -le $((3 * chunk_size)) ]; then
+	echo "ci/mongodb.sh: large.bin is $large_len bytes, which is not more" >&2
+	echo "ci/mongodb.sh: than three chunks of $chunk_size" >&2
+	exit 1
+fi
+echo "ci/mongodb.sh: large.bin is $large_len bytes in chunks of $chunk_size"
+
 # ------------------------------------------------------- the content types
 #
 # Each of the three cases needs its content type in a particular place, and
@@ -268,5 +291,6 @@ MONGO_LARGE=$WORK/large.bin
 MONGO_URI=$uri
 MONGO_SMALL_ID=$small_id
 MONGO_LARGE_ID=$large_id
+MONGO_CHUNK_SIZE=$chunk_size
 MONGO_PLAIN_ID=$plain_id
 EOF

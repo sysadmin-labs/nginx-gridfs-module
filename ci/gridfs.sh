@@ -248,6 +248,53 @@ else
 	note "code $code, $(wc -c < "$WORK/out/suffix.bin" | tr -d ' ') bytes"
 fi
 
+# Ranges on either side of a chunk boundary.  A range is answered by
+# finding the chunk it starts in, skipping into it, and reading on through
+# as many chunks as it takes; every case below starts or ends somewhere a
+# mistake in that arithmetic shows, and the bytes are compared with the
+# same slice of the file on disk.
+CS=${MONGO_CHUNK_SIZE:?no chunk size in paths.env, run ci/mongodb.sh again}
+
+# range_case <what> <first byte> <last byte> [<Range value>]
+range_case() {
+	_from=$2
+	_to=$3
+	_hdr=${4:-bytes=$_from-$_to}
+	_len=$((_to - _from + 1))
+	tail -c +$((_from + 1)) "$MONGO_LARGE" | head -c "$_len" \
+		> "$WORK/out/case.want"
+	_head=$(curl -s -o "$WORK/out/case.bin" -D - --max-time 30 \
+		-H "Range: $_hdr" "http://127.0.0.1:$PORT/id/$LARGE_ID" \
+		2>/dev/null | tr -d '\r' || true)
+	_code=$(printf '%s\n' "$_head" | sed -n '1s/[^ ]* \([0-9]*\).*/\1/p')
+	_cr=$(printf '%s\n' "$_head" | sed -n 's/^[Cc]ontent-[Rr]ange: *//p')
+	echo "--- $1: $_hdr ---"
+	if [ "$_code" = 206 ] &&
+		[ "$_cr" = "bytes $_from-$_to/$large_len" ] &&
+		cmp -s "$WORK/out/case.bin" "$WORK/out/case.want"
+	then
+		echo "  206, $_cr, $_len bytes byte for byte"
+	else
+		note "code $_code, Content-Range \"$_cr\", $(wc -c < "$WORK/out/case.bin" | tr -d ' ') of $_len bytes"
+		cmp "$WORK/out/case.bin" "$WORK/out/case.want" 2>&1 | head -2 |
+			sed 's/^/  /' >&2
+	fi
+}
+
+range_case "the end of the first chunk and the start of the second" \
+	$((CS - 100)) $((CS + 99))
+range_case "exactly the second chunk" $CS $((2 * CS - 1))
+range_case "from inside the first chunk to inside the third" \
+	100000 $((2 * CS + 100000))
+range_case "one byte on either side of the second boundary" \
+	$((2 * CS - 1)) $((2 * CS))
+range_case "the first byte of the last chunk" $((3 * CS)) $((3 * CS))
+range_case "from the start of the last chunk to the end" \
+	$((3 * CS)) $((large_len - 1)) "bytes=$((3 * CS))-"
+range_case "a suffix reaching back into the third chunk" \
+	$((3 * CS - 1000)) $((large_len - 1)) "bytes=-$((large_len - 3 * CS + 1000))"
+range_case "everything but the first byte" 1 $((large_len - 1)) "bytes=1-"
+
 echo "--- a range that starts past the end ---"
 code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
 	-H "Range: bytes=$((large_len + 10))-" \

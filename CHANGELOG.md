@@ -6,6 +6,15 @@ Newest first.  Dates are release dates.
 
 ### Fixed
 
+- CI: the "file of many chunks" in `ci/gridfs.sh` was a file of one.
+  `large.bin` from `ci/mongodb.sh` was 120000 bytes and GridFS chunks are
+  261120, so reading across a chunk boundary and a range that starts in a
+  later chunk were never asked.  It is 840000 bytes now, three whole
+  chunks and a short fourth, `ci/mongodb.sh` refuses to go on if the
+  record says otherwise, and `ci/gridfs.sh` asks eight ranges that start
+  or end on either side of a boundary and compares each with the same
+  slice of the file on disk.  All of them passed against the module as
+  it was.
 - CI: the Test::Nginx cache is now keyed by the Perl build, not just by
   the runner OS.  When the hosted image moved to Ubuntu 26.04 the cached
   `~/perl5` tree was restored against a new interpreter and every test
