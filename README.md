@@ -165,7 +165,10 @@ pinned by digest in `.github/versions.env`, because MongoDB is not a
 package on Ubuntu -- it was dropped over the licence change.  MongoDB
 publishes no FreeBSD archive, so `ci/mongodb.sh` uses an installed server
 there instead, `databases/mongodb70` with `databases/mongodb-tools` beside
-it; the workflow still runs the end-to-end check on Linux only.
+it; the workflow still runs the end-to-end check on Linux only.  The same
+goes for a Linux the Ubuntu build is not made for: with `MONGO_FROM_PATH`
+set, `ci/mongodb.sh` takes `mongod` and the tools from `PATH`, which is how
+it runs on Rocky Linux 9 with MongoDB's archives for RHEL 9.
 
 ## License
 

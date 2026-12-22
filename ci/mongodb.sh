@@ -6,6 +6,9 @@
 #
 #     MONGO_PORT   port to listen on, 17017 by default
 #     MONGO_DB     database to use, ngxtest by default
+#     MONGO_FROM_PATH
+#                  when set, take mongod and the tools from PATH on Linux
+#                  too, instead of the pinned Ubuntu archives
 #
 # On Linux the server and the tools come from MongoDB's own archives,
 # pinned by digest in .github/versions.env and unpacked under ci-work/, so
@@ -13,6 +16,11 @@
 # dropped MongoDB over the licence change.  MongoDB publishes no FreeBSD
 # archive, so there the installed ones are used -- databases/mongodb70 and
 # databases/mongodb-tools.
+#
+# MONGO_FROM_PATH is for a Linux the Ubuntu build is not made for, such as
+# a RHEL 9 or Rocky 9 machine: put MongoDB's own archives for that system
+# on PATH and the rest of this runs unchanged.  The continuous integration
+# never sets it.
 #
 # It leaves an already running server on that port alone.
 
@@ -45,7 +53,7 @@ mkdir -p "$WORK/data" "$WORK/dl"
 # FreeBSD has the server in its ports tree, databases/mongodb70 and newer
 # with databases/mongodb-tools beside it.  Either way the server runs out
 # of ci-work/ on a port of its own and nothing of the host's is touched.
-if [ "$(uname -s)" = Linux ]; then
+if [ "$(uname -s)" = Linux ] && [ -z "${MONGO_FROM_PATH:-}" ]; then
 	base=https://fastdl.mongodb.org
 
 	"$SRC/ci/fetch-verify.sh" \
@@ -67,6 +75,10 @@ if [ "$(uname -s)" = Linux ]; then
 else
 	for t in mongod mongofiles mongoexport mongoimport; do
 		command -v "$t" > /dev/null 2>&1 || {
+			if [ -n "${MONGO_FROM_PATH:-}" ]; then
+				echo "ci/mongodb.sh: MONGO_FROM_PATH is set and $t is not on PATH" >&2
+				exit 2
+			fi
 			echo "ci/mongodb.sh: MongoDB publishes no archive for $(uname -s)," >&2
 			echo "ci/mongodb.sh: and $t is not installed either, so this cannot" >&2
 			echo "ci/mongodb.sh: run here.  The module builds and the suite in t/" >&2

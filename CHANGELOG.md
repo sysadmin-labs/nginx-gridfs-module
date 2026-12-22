@@ -13,6 +13,12 @@ Newest first.  Dates are release dates.
   binaries are mismatched`, taking Build & Test, A/UBSan and Valgrind
   down together.
 
+### Added
+
+- CI: `ci/mongodb.sh` takes `mongod` and the tools from `PATH` when
+  `MONGO_FROM_PATH` is set, for a Linux the pinned Ubuntu archives are
+  not built for.  The continuous integration does not set it.
+
 ## v0.9.1 (2026-10-13)
 
 ### Fixed
